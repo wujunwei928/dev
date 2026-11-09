@@ -36,11 +36,11 @@ type Container struct {
 // 非 git 顶层目录、bare 仓库跳过计数。
 type ScanResult struct {
 	Repos      []Snapshot  // 顶层仓库（Name 为一级目录名）
-	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内）
-	Containers []Container // 容器目录
-	Bare       int         // bare 仓库跳过计数（不参与分组，也不算非 git 目录）
+	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内，嵌套同理）
+	Containers []Container // 容器目录（子树仅含 bare 仓库的顶层目录也是 0 子仓库容器）
+	Bare       int         // bare 仓库跳过计数（顶层 + 容器内嵌套；不参与分组，也不算非 git 目录）
 
-	bareDirs      []string // bare 仓库顶层目录名（仅大小计算用）
+	bareDirs      []string // 顶层 bare 仓库目录名（仅大小计算用；嵌套 bare 已含在容器整体大小内，不重复计）
 	topLevelBytes int64    // 顶层条目（仓库+容器+bare+非git）大小合计，MeasureSizes 填写
 }
 
@@ -52,14 +52,15 @@ type containerPlan struct {
 
 // discoverAll 发现 root 下至多 depth 层的仓库与容器规划，Scan 与 FetchRoot
 // 共用同一发现逻辑（保证 fetch 与统计看到同一批仓库）。只做文件系统判断，不调 git。
-// bare 仓库（顶层直接子级）跳过并单独计数（返回目录名），不下钻也不算非 git 目录。
-func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit, bareDirs []string, err error) {
+// bare 仓库跳过并单独计数（返回目录名），不下钻也不算非 git 目录——顶层与嵌套同口径
+// （嵌套 bare 计入 nestedBare，其大小已含在所属容器整体大小内，不再单独累计）。
+func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit, bareDirs, nestedBare []string, err error) {
 	if depth < 1 {
 		depth = 1
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("读取目录 %s: %w", root, err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("读取目录 %s: %w", root, err)
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -76,31 +77,35 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 			continue
 		}
 		var subs []foundRepo
+		var subBare []string
 		if depth > 1 {
-			discover(dir, name, depth-1, &subs)
+			discover(dir, name, depth-1, &subs, &subBare)
 		}
-		if len(subs) == 0 {
+		if len(subs) == 0 && len(subBare) == 0 {
 			nonGit = append(nonGit, name)
 			continue
 		}
+		// 子树内含仓库或 bare 仓库即为容器（bare 不算非 git，与顶层口径一致；
+		// 仅含 bare 的容器没有子仓库条目，大小照常按容器整体计入总占用）。
 		plans = append(plans, containerPlan{name: name, repos: subs})
+		nestedBare = append(nestedBare, subBare...)
 	}
-	return top, plans, nonGit, bareDirs, nil
+	return top, plans, nonGit, bareDirs, nestedBare, nil
 }
 
 // Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
-// 更深层级时本身非 git 但子树（深度内）含仓库的顶层目录视为容器，
-// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并计数；
-// 其余顶层目录计入 nonGit。不进入任何仓库内部。只统计，不做任何修改。
-// 输出按名字排序保证确定。
+// 更深层级时本身非 git 但子树（深度内）含仓库或 bare 的顶层目录视为容器，
+// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并计数
+// （顶层与嵌套同口径）；其余顶层目录计入 nonGit。不进入任何仓库内部。
+// 只统计，不做任何修改。输出按名字排序保证确定。
 func Scan(root string, depth int) (ScanResult, error) {
 	var res ScanResult
-	top, plans, nonGit, bareDirs, err := discoverAll(root, depth)
+	top, plans, nonGit, bareDirs, nestedBare, err := discoverAll(root, depth)
 	if err != nil {
 		return res, err
 	}
 	res.NonGit = nonGit
-	res.Bare = len(bareDirs)
+	res.Bare = len(bareDirs) + len(nestedBare)
 	res.bareDirs = bareDirs
 
 	// 采集阶段：全部仓库并发快照（顶层 + 容器子仓库），顺序与发现顺序一致。
@@ -134,10 +139,11 @@ func Scan(root string, depth int) (ScanResult, error) {
 	return res, nil
 }
 
-// discover 递归发现 dir 子树内的 git 仓库：budget 为 dir 下还能下钻的层数，
-// rel 为 dir 相对 root 的正斜杠路径。仓库是统计单元，不进入其内部；
+// discover 递归发现 dir 子树内的 git 仓库与 bare 仓库：budget 为 dir 下还能下钻的
+// 层数，rel 为 dir 相对 root 的正斜杠路径。仓库是统计单元，不进入其内部；
+// bare 与顶层同口径——计数（记入 bare）、不下钻、不计非 git；
 // 无法读取的目录按其中无仓库处理。
-func discover(dir, rel string, budget int, out *[]foundRepo) {
+func discover(dir, rel string, budget int, out *[]foundRepo, bare *[]string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -153,8 +159,12 @@ func discover(dir, rel string, budget int, out *[]foundRepo) {
 			*out = append(*out, foundRepo{dir: child, rel: childRel})
 			continue
 		}
+		if isBareDir(child) {
+			*bare = append(*bare, childRel)
+			continue
+		}
 		if budget > 1 {
-			discover(child, childRel, budget-1, out)
+			discover(child, childRel, budget-1, out, bare)
 		}
 	}
 }

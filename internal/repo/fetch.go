@@ -21,7 +21,7 @@ const fetchTimeout = 30 * time.Second
 func FetchRoot(root string, depth int) map[string]bool {
 	failed := map[string]bool{}
 
-	top, plans, _, _, err := discoverAll(root, depth)
+	top, plans, _, _, _, err := discoverAll(root, depth)
 	if err != nil {
 		return failed // 目录不可读时随后的 Scan 会报错，这里不重复处理
 	}

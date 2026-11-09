@@ -533,6 +533,76 @@ func TestRepoCmdDepthThree(t *testing.T) {
 	}
 }
 
+// 接缝 A（bare 判定下沉）：容器下钻路径同样识别 bare 仓库——计入 bare 计数、
+// 不下钻、不产生仓库条目、不算非 git，与顶层口径一致；容器内其余子仓库照常采集。
+func TestRepoCmdBareInsideContainer(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("proj")
+	tr.CleanSynced("proj/app")
+	tr.Bare("proj/mirror.git") // 容器内的 bare：此前既不计数还被无谓下钻
+	tr.Bare("top.git")         // 顶层 bare：口径对照
+	out := runRepoJSON(t, tr.Root)
+
+	wantInt(t, "bare", out["bare"], 2) // 顶层 + 容器内各一个
+	conts := containersOf(t, out)
+	if len(conts) != 1 || conts[0]["name"] != "proj" {
+		t.Fatalf("容器汇总 = %v, want 仅 proj", conts)
+	}
+	wantInt(t, "container repos", conts[0]["repos"], 1) // bare 不产生子仓库条目
+	for _, key := range []string{"synced", "unpushed", "dirty", "no-remote"} {
+		for _, r := range reposOf(t, group(t, out, key)) {
+			if strings.Contains(r["name"].(string), "mirror") {
+				t.Fatalf("bare 仓库不应出现在分组 %q: %v", key, r)
+			}
+		}
+	}
+	nonGit := out["nonGit"].(map[string]any)
+	wantInt(t, "nonGit count", nonGit["count"], 0)
+}
+
+// 接缝 A（bare 判定下沉）：子树内只有 bare 仓库的顶层目录不计 nonGit
+// （与顶层口径一致：bare 不算非 git；含 git 数据的目录不该被当无 git 内容的垃圾提示删除），
+// 成为 0 子仓库容器，大小照常计入总占用。
+func TestRepoCmdBareOnlySubtree(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("mirrors")
+	tr.Bare("mirrors/x.git")
+	out := runRepoJSON(t, tr.Root)
+
+	wantInt(t, "bare", out["bare"], 1)
+	nonGit := out["nonGit"].(map[string]any)
+	wantInt(t, "nonGit count", nonGit["count"], 0)
+	conts := containersOf(t, out)
+	if len(conts) != 1 || conts[0]["name"] != "mirrors" {
+		t.Fatalf("容器汇总 = %v, want 仅 mirrors（0 子仓库容器）", conts)
+	}
+	wantInt(t, "container repos", conts[0]["repos"], 0)
+	if n := int64(conts[0]["sizeBytes"].(float64)); n <= 0 {
+		t.Fatalf("容器 sizeBytes = %v, want > 0（大小计入总占用）", conts[0]["sizeBytes"])
+	}
+}
+
+// 接缝 A（bare 判定下沉 × --depth）：更深层的 bare 仓库在递归深度内同样计数；
+// 默认深度看不到的层级维持原口径（按非 git 目录计）。
+func TestRepoCmdBareAtDepth(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("outer/mid")
+	tr.Bare("outer/mid/mirror.git")
+
+	// 默认深度（2）：mid 不下钻，outer 子树内既无仓库也无 bare → 非 git 目录
+	out := runRepoJSON(t, tr.Root)
+	wantInt(t, "bare", out["bare"], 0)
+	if dirs, ok := out["nonGit"].(map[string]any)["dirs"].([]any); !ok || len(dirs) != 1 || dirs[0] != "outer" {
+		t.Fatalf("默认深度 nonGit dirs = %v, want [outer]", out["nonGit"])
+	}
+
+	// --depth 3：mirror.git 被识别为 bare 并计数，outer 不再计入非 git
+	out = runRepoJSON(t, tr.Root, "--depth", "3")
+	wantInt(t, "bare", out["bare"], 1)
+	nonGit := out["nonGit"].(map[string]any)
+	wantInt(t, "nonGit count", nonGit["count"], 0)
+}
+
 // findRepo 在整份输出里按分组与名字找仓库快照，找不到即失败。
 func findRepo(t *testing.T, out map[string]any, groupKey, name string) map[string]any {
 	t.Helper()
