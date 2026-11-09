@@ -39,7 +39,7 @@ func RenderReport(r Report) {
 		data := pterm.TableData{{"仓库", "分支", "领先", "暂存", "修改", "未跟踪"}}
 		for _, snap := range g.Repos {
 			data = append(data, []string{
-				snap.Name,
+				repoLabel(snap),
 				snap.Branch,
 				pushState(snap),
 				strconv.Itoa(snap.Staged),
@@ -59,6 +59,15 @@ func RenderReport(r Report) {
 		return
 	}
 	pterm.Println(nonGit + "：" + strings.Join(r.NonGit.Dirs, "、"))
+}
+
+// repoLabel 渲染仓库列：--fetch 模式下 fetch 失败的仓库追加 ⚠ 远程未验证 行内标记，
+// 提示本地判定未经过远程验证（归类不变，仍按本地数据）。
+func repoLabel(snap Snapshot) string {
+	if snap.FetchFailed {
+		return snap.Name + " ⚠ 远程未验证"
+	}
+	return snap.Name
 }
 
 // pushState 渲染"领先"列：无远程记 -，未设 upstream 记 无upstream。

@@ -75,6 +75,27 @@ func (tr *Tree) Dirty(name string) string {
 	return repo
 }
 
+// UnreachableRemote 造"远程不可达"仓库：已推送（本地判定已同步），随后 remote 指向不存在的本地路径。
+// --fetch 模式下 fetch 立即失败（⚠ 远程未验证），归类仍按本地数据（已同步）。
+func (tr *Tree) UnreachableRemote(name string) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	tr.git(repo, "remote", "set-url", "origin",
+		filepath.ToSlash(filepath.Join(tr.tmp, "remotes", "nonexistent-"+name+".git")))
+	return repo
+}
+
+// RemoteBranchDeleted 造"远程分支已消失"仓库：已推送（本地缓存仍显示已同步），
+// 随后在裸 origin 上删除 main 引用。任何 fetch --prune 都会修剪掉过期的
+// remote-tracking 引用使判定变为未推送，是"是否真的执行了 fetch"的行为探针。
+func (tr *Tree) RemoteBranchDeleted(name string) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	origin := filepath.Join(tr.tmp, "remotes", name+".git")
+	tr.git(origin, "update-ref", "-d", "refs/heads/main")
+	return repo
+}
+
 // NonGitDir 造一个非 git 子目录（内含普通文件）。
 func (tr *Tree) NonGitDir(name string) string {
 	tr.TB.Helper()

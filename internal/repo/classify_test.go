@@ -33,6 +33,11 @@ func TestClassify(t *testing.T) {
 			snap: repo.Snapshot{HasRemote: true, HasUpstream: true, Ahead: 0},
 			want: repo.CategorySynced,
 		},
+		{
+			name: "fetch 失败不改变归类（⚠ 远程未验证 仅是标记，仍按本地数据）",
+			snap: repo.Snapshot{HasRemote: true, HasUpstream: true, Ahead: 0, FetchFailed: true},
+			want: repo.CategorySynced,
+		},
 	}
 
 	for _, tt := range tests {
