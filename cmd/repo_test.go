@@ -28,13 +28,14 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// runRepoJSON 执行 `dev repo --json <target>`，返回解码后的整份 JSON。
+// runRepoJSON 执行 `dev repo --json [extraArgs...] <target>`，返回解码后的整份 JSON。
 // 走通用 map 断言线格式（json tag 契约），不复用内部类型避免同义反复。
-func runRepoJSON(t *testing.T, target string) map[string]any {
+func runRepoJSON(t *testing.T, target string, extraArgs ...string) map[string]any {
 	t.Helper()
 
 	var buf bytes.Buffer
-	rootCmd.SetArgs([]string{"repo", "--json", target})
+	args := append([]string{"repo", "--json"}, extraArgs...)
+	rootCmd.SetArgs(append(args, target))
 	rootCmd.SetOut(&buf)
 	rootCmd.SetErr(&buf)
 	t.Cleanup(func() {
@@ -289,6 +290,35 @@ func TestRepoCmdContainerDrilldown(t *testing.T) {
 	}
 	wantInt(t, "nonGit count", nonGit["count"], 1)
 	if want := []any{"notes"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+}
+
+// 接缝 A（--depth 1）：等同仅扫一级——容器不下钻，按普通非 git 目录计入。
+func TestRepoCmdDepthOne(t *testing.T) {
+	root := fixture.ContainerTree(t)
+	out := runRepoJSON(t, root, "--depth", "1")
+
+	if conts := containersOf(t, out); len(conts) != 0 {
+		t.Fatalf("--depth 1 不应发现容器, 实际 %v", conts)
+	}
+	for _, key := range []string{"synced", "unpushed", "dirty", "no-remote"} {
+		want := 0
+		if key == "synced" {
+			want = 1 // 仅顶层 top-synced，容器子仓库一律不可见
+		}
+		wantInt(t, key+" count", group(t, out, key)["count"], want)
+	}
+	if repos := reposOf(t, group(t, out, "synced")); len(repos) != 1 || repos[0]["name"] != "top-synced" {
+		t.Fatalf("synced 条目 = %v, want 仅 top-synced", repos)
+	}
+	// 未下钻的容器与普通目录一并计入非 git 目录
+	nonGit, ok := out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	wantInt(t, "nonGit count", nonGit["count"], 2)
+	if want := []any{"notes", "xcx"}; !reflect.DeepEqual(nonGit["dirs"], want) {
 		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
 	}
 }

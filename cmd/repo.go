@@ -16,6 +16,7 @@ func init() {
 // NewCmdRepo 统计目录下 git 仓库状态（磁盘清理前的安全分类）。
 func NewCmdRepo() *cobra.Command {
 	var jsonOut bool
+	var depth int
 
 	cmd := &cobra.Command{
 		Use:   "repo [路径]",
@@ -36,7 +37,7 @@ func NewCmdRepo() *cobra.Command {
 				return err
 			}
 
-			scan, err := repo.Scan(root)
+			scan, err := repo.Scan(root, depth)
 			if err != nil {
 				return err
 			}
@@ -53,5 +54,7 @@ func NewCmdRepo() *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "以 JSON 输出（与报告同构）")
+	cmd.Flags().IntVar(&depth, "depth", repo.DefaultDepth,
+		"目录扫描深度（默认 2：容器目录下钻一层；1 为仅扫一级）")
 	return cmd
 }

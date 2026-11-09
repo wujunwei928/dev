@@ -14,6 +14,9 @@ import (
 // scanWorkers 是仓库级采集的并发度。
 const scanWorkers = 8
 
+// DefaultDepth 是默认扫描深度：顶层仓库 + 容器下钻一层，共两层。
+const DefaultDepth = 2
+
 // foundRepo 是发现阶段记录的一个仓库：磁盘路径与相对 root 的显示路径。
 type foundRepo struct {
 	dir string
@@ -35,11 +38,15 @@ type ScanResult struct {
 	Containers []Container // 容器目录
 }
 
-// Scan 扫描 root：顶层 git 仓库直接采集；本身非 git 但直接子目录含仓库的顶层目录
-// 视为容器，下钻一层采集其子仓库；其余顶层目录计入 nonGit。
+// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻），
+// 默认 DefaultDepth = 2 时本身非 git 但直接子目录含仓库的顶层目录视为容器，
+// 下钻一层采集其子仓库；其余顶层目录计入 nonGit。
 // 不进入任何仓库内部。只统计，不做任何修改。输出按名字排序保证确定。
-func Scan(root string) (ScanResult, error) {
+func Scan(root string, depth int) (ScanResult, error) {
 	var res ScanResult
+	if depth < 1 {
+		depth = 1
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return res, fmt.Errorf("读取目录 %s: %w", root, err)
@@ -62,7 +69,10 @@ func Scan(root string) (ScanResult, error) {
 			top = append(top, foundRepo{dir: dir, rel: name})
 			continue
 		}
-		subs := discover(dir, name)
+		var subs []foundRepo
+		if depth > 1 {
+			subs = discover(dir, name)
+		}
 		if len(subs) == 0 {
 			res.NonGit = append(res.NonGit, name)
 			continue
