@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 
@@ -631,5 +634,286 @@ func TestRepoCmdDefaultModeNoFetch(t *testing.T) {
 		if s["fetchFailed"] != false {
 			t.Fatalf("%s fetchFailed = %v, want false（默认模式不该 fetch）", name, s["fetchFailed"])
 		}
+	}
+}
+
+// 接缝 A（#15）：每行仓库快照含 大小/提交数/最后活动。
+// 提交数取 HEAD 可达提交数；最后活动取 HEAD 的 committer 时间（RFC3339）；
+// 零提交仓库提交数为 0、最后活动为空；大小为整个目录（含 .git）的字节数。
+func TestRepoCmdJSONRepoMetrics(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.CleanSynced("synced-1")
+	tr.UnpushedN("many-commits", 4) // 1 个已推 + 4 个本地 = 5 个提交
+	tr.CommitDate = "2020-05-01T12:00:00+08:00" // 跨年提交：最后活动停在 2020
+	tr.NoRemote("old-repo")
+	tr.CommitDate = ""
+	tr.EmptyRemoteClean("empty") // 零提交：无最后活动
+
+	out := runRepoJSON(t, tr.Root)
+
+	s := findRepo(t, out, "synced", "synced-1")
+	wantInt(t, "synced-1 commitCount", s["commitCount"], 1)
+	thisYear := strconv.Itoa(time.Now().Year()) + "-"
+	if act, ok := s["lastActivity"].(string); !ok || !strings.HasPrefix(act, thisYear) {
+		t.Fatalf("synced-1 lastActivity = %v, want 当年（%s）开头的 RFC3339", s["lastActivity"], thisYear)
+	}
+	if n, ok := s["sizeBytes"].(float64); !ok || n <= 0 {
+		t.Fatalf("synced-1 sizeBytes = %v, want > 0（含 .git）", s["sizeBytes"])
+	}
+
+	m := findRepo(t, out, "unpushed", "many-commits")
+	wantInt(t, "many-commits commitCount", m["commitCount"], 5)
+
+	o := findRepo(t, out, "no-remote", "old-repo")
+	if act, ok := o["lastActivity"].(string); !ok || !strings.HasPrefix(act, "2020-05-01") {
+		t.Fatalf("old-repo lastActivity = %v, want 2020-05-01 开头（跨年提交时间保留）", o["lastActivity"])
+	}
+
+	e := findRepo(t, out, "synced", "empty")
+	wantInt(t, "empty commitCount", e["commitCount"], 0)
+	if e["lastActivity"] != "" {
+		t.Fatalf("empty lastActivity = %v, want 空串（零提交无活动）", e["lastActivity"])
+	}
+}
+
+// summaryOf 取顶部汇总块。
+func summaryOf(t *testing.T, out map[string]any) map[string]any {
+	t.Helper()
+	s, ok := out["summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 summary 块: %#v", out["summary"])
+	}
+	return s
+}
+
+// 接缝 A（#15）：顶部汇总——仓库总数（一级+容器内）、总占用（顶层条目合计，
+// 每个顶层条目只算一次防容器双计）、可释放空间（已同步组合计）。
+// 总占用做精确核算：顶层仓库 sizeBytes + 容器整体 sizeBytes + 非 git 目录字节数
+// （fixture 的 notes/note.txt 内容字节数确定），若容器子仓库被双计则等式必不成立。
+func TestRepoCmdJSONSummary(t *testing.T) {
+	root := fixture.ContainerTree(t)
+	out := runRepoJSON(t, root)
+
+	sum := summaryOf(t, out)
+	wantInt(t, "summary repos", sum["repos"], 5)        // top-synced + 容器 4 子仓库
+	wantInt(t, "summary subRepos", sum["subRepos"], 4)
+	wantInt(t, "summary containers", sum["containers"], 1)
+	wantInt(t, "summary nonGitDirs", sum["nonGitDirs"], 1)
+
+	// 顶层条目精确核算：top-synced + xcx 整体 + notes
+	topSize := int64(findRepo(t, out, "synced", "top-synced")["sizeBytes"].(float64))
+	conts := containersOf(t, out)
+	if contSize := int64(conts[0]["sizeBytes"].(float64)); contSize <= 0 {
+		t.Fatalf("容器 sizeBytes = %v, want > 0", conts[0]["sizeBytes"])
+	} else {
+		wantTotal := topSize + contSize + int64(len("不是仓库\n"))
+		wantInt64(t, "summary totalBytes（顶层条目合计，容器子仓库不双计）",
+			sum["totalBytes"], wantTotal)
+	}
+
+	// 可释放空间 = 已同步组合计（仅 top-synced；容器内已同步子仓库不逐条列出）
+	freeable := int64(findRepo(t, out, "synced", "top-synced")["sizeBytes"].(float64))
+	wantInt64(t, "summary freeableBytes（已同步组合计）", sum["freeableBytes"], freeable)
+}
+
+// wantInt64 是 wantInt 的 int64 版（大小字节数超出 float64 精度前足够用）。
+func wantInt64(t *testing.T, ctx string, got any, want int64) {
+	t.Helper()
+	n, ok := got.(float64)
+	if !ok || int64(n) != want {
+		t.Fatalf("%s = %v, want %d", ctx, got, want)
+	}
+}
+
+// orderOf 提取分组下仓库快照的 name 序列（断言排序用）。
+func orderOf(t *testing.T, g map[string]any) []string {
+	t.Helper()
+	names := make([]string, 0, 4)
+	for _, r := range reposOf(t, g) {
+		names = append(names, r["name"].(string))
+	}
+	return names
+}
+
+// 接缝 A（#15）：各组默认排序——已同步按大小降序、未推送按未推提交数降序、
+// 未提交变更按脏文件数降序、无远程按最后活动时间降序（新→旧）。
+// 仓库命名故意与期望顺序相反：若实现退化为按名排序，本测试失败。
+func TestRepoCmdSortDefaults(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.CommitDate = "2021-03-04T10:00:00+08:00"
+	tr.SyncedSized("zz-big", 2<<20, 1) // 大而旧
+	tr.CommitDate = ""
+	tr.SyncedSized("aa-small", 16<<10, 3) // 小而新、提交多
+
+	tr.UnpushedN("zz-ahead3", 3)
+	tr.UnpushedN("aa-ahead1", 1)
+
+	tr.DirtyN("zz-dirty5", 3) // staged1+modified1+untracked3 = 5
+	tr.DirtyN("aa-dirty2", 0) // staged1+modified1 = 2
+
+	tr.CommitDate = "2020-06-07T09:00:00+08:00"
+	tr.NoRemote("aa-old")
+	tr.CommitDate = ""
+	tr.NoRemote("zz-new")
+
+	out := runRepoJSON(t, tr.Root)
+
+	if got := orderOf(t, group(t, out, "synced")); !reflect.DeepEqual(got, []string{"zz-big", "aa-small"}) {
+		t.Fatalf("synced 默认按大小降序 = %v", got)
+	}
+	if got := orderOf(t, group(t, out, "unpushed")); !reflect.DeepEqual(got, []string{"zz-ahead3", "aa-ahead1"}) {
+		t.Fatalf("unpushed 默认按未推提交数降序 = %v", got)
+	}
+	if got := orderOf(t, group(t, out, "dirty")); !reflect.DeepEqual(got, []string{"zz-dirty5", "aa-dirty2"}) {
+		t.Fatalf("dirty 默认按脏文件数降序 = %v", got)
+	}
+	if got := orderOf(t, group(t, out, "no-remote")); !reflect.DeepEqual(got, []string{"zz-new", "aa-old"}) {
+		t.Fatalf("no-remote 默认按最后活动降序 = %v", got)
+	}
+}
+
+// runRepoExpectError 执行预期失败的 `dev repo --json [flags] <target>`，返回错误信息。
+func runRepoExpectError(t *testing.T, target string, flags ...string) error {
+	t.Helper()
+	if repoCmd, _, err := rootCmd.Find([]string{"repo"}); err == nil {
+		repoCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+		})
+	}
+	args := append([]string{"repo", "--json"}, flags...)
+	args = append(args, target)
+	var buf bytes.Buffer
+	rootCmd.SetArgs(args)
+	rootCmd.SetOut(&buf)
+	rootCmd.SetErr(&buf)
+	t.Cleanup(func() {
+		rootCmd.SetArgs(nil)
+		rootCmd.SetOut(nil)
+		rootCmd.SetErr(nil)
+	})
+	err := rootCmd.Execute()
+	if err == nil {
+		t.Fatalf("dev repo %v 应失败，实际成功:\n%s", args, buf.String())
+	}
+	return err
+}
+
+// 接缝 A（#15）：--sort=size|time|commits 统一覆盖各组默认排序（含已同步组），
+// 报告记录生效键；非法取值报错而非静默忽略。
+func TestRepoCmdSortOverride(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.CommitDate = "2021-03-04T10:00:00+08:00"
+	tr.SyncedSized("zz-big", 2<<20, 1) // 大、旧、1 提交
+	tr.CommitDate = ""
+	tr.SyncedSized("aa-small", 16<<10, 3) // 小、新、3 提交
+	root := tr.Root
+
+	// 默认：按大小 [zz-big, aa-small]，sort 记录 default
+	out := runRepoJSON(t, root)
+	if got := orderOf(t, group(t, out, "synced")); !reflect.DeepEqual(got, []string{"zz-big", "aa-small"}) {
+		t.Fatalf("默认排序 = %v", got)
+	}
+	if out["sort"] != "default" {
+		t.Fatalf("sort = %v, want default", out["sort"])
+	}
+
+	// --sort time：统一按最后活动降序 [aa-small(新), zz-big(旧)]
+	out = runRepoJSON(t, root, "--sort", "time")
+	if got := orderOf(t, group(t, out, "synced")); !reflect.DeepEqual(got, []string{"aa-small", "zz-big"}) {
+		t.Fatalf("--sort time = %v", got)
+	}
+	if out["sort"] != "time" {
+		t.Fatalf("sort = %v, want time", out["sort"])
+	}
+
+	// --sort commits：统一按提交数降序 [aa-small(3), zz-big(1)]
+	out = runRepoJSON(t, root, "--sort", "commits")
+	if got := orderOf(t, group(t, out, "synced")); !reflect.DeepEqual(got, []string{"aa-small", "zz-big"}) {
+		t.Fatalf("--sort commits = %v", got)
+	}
+
+	// --sort size：与默认一致的显式覆盖
+	out = runRepoJSON(t, root, "--sort", "size")
+	if got := orderOf(t, group(t, out, "synced")); !reflect.DeepEqual(got, []string{"zz-big", "aa-small"}) {
+		t.Fatalf("--sort size = %v", got)
+	}
+	if out["sort"] != "size" {
+		t.Fatalf("sort = %v, want size", out["sort"])
+	}
+
+	// 非法取值：命令报错
+	if err := runRepoExpectError(t, root, "--sort", "bogus"); err == nil {
+		t.Fatalf("--sort bogus 应报错")
+	}
+}
+
+// 接缝 A（#15 补齐，spec 故事 16 完整性）：📦容器汇总的"远程未验证"计数覆盖容器内
+// fetch 失败的子仓库——包括被抑制不逐条列出的已同步子仓库（其 ⚠ 标记在分组节不可见），
+// 与已列出的红牌子仓库。
+func TestRepoCmdContainerFetchUnverified(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("xcx")
+	tr.UnreachableRemote("xcx/sub-synced") // 已同步：被抑制不逐条列出，⚠ 只能靠容器计数可见
+	tr.UnreachableRemoteDirty("xcx/sub-dirty") // 脏：逐条列出且带 ⚠，同时计入容器计数
+	tr.CleanSynced("xcx/sub-fine")         // fetch 成功：不计数
+	tr.UnreachableRemote("top-broken")     // 顶层仓库：不进容器计数
+
+	out := runRepoJSON(t, tr.Root, "--fetch")
+
+	conts := containersOf(t, out)
+	if len(conts) != 1 || conts[0]["name"] != "xcx" {
+		t.Fatalf("容器汇总 = %v, want 仅 xcx", conts)
+	}
+	wantInt(t, "container fetchUnverified", conts[0]["fetchUnverified"], 2)
+
+	// 被抑制的已同步子仓库不出现在分组节（其 ⚠ 由容器计数表达）
+	for _, r := range reposOf(t, group(t, out, "synced")) {
+		if r["name"] == "xcx/sub-synced" {
+			t.Fatalf("xcx/sub-synced 应被抑制不逐条列出: %v", r)
+		}
+	}
+	// 红牌子仓库照常逐条列出且带失败标记
+	if s := findRepo(t, out, "dirty", "xcx/sub-dirty"); s["fetchFailed"] != true {
+		t.Fatalf("xcx/sub-dirty fetchFailed = %v, want true", s["fetchFailed"])
+	}
+}
+
+// 接缝 A（#15）：💡 确定性建议——纯规则生成、零主观内容，按严重度排列：
+// 无远程计数 / 未推提交最多的容器 / 脏仓库计数 / 已同步可释放空间（--fetch 提醒）；
+// 无可建议项时为空数组。
+func TestRepoCmdAdvice(t *testing.T) {
+	root := fixture.ContainerTree(t) // top-synced + xcx(app-ahead 1 未推 / app-dirty / app-local)
+	out := runRepoJSON(t, root)
+
+	raw, ok := out["advice"].([]any)
+	if !ok {
+		t.Fatalf("输出缺少 advice 数组: %#v", out["advice"])
+	}
+	joined := ""
+	for _, a := range raw {
+		s, ok := a.(string)
+		if !ok {
+			t.Fatalf("advice 条目不是字符串: %#v", a)
+		}
+		joined += s + "\n"
+	}
+	for _, want := range []string{
+		"无远程仓库 1 个",
+		"容器 xcx 有 1 个未推提交，清理前先处理",
+		"未提交变更仓库 1 个",
+		"已同步组可释放",
+		"--fetch 验证远程仍在",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("advice 缺少 %q，实际:\n%s", want, joined)
+		}
+	}
+
+	// 无仓库树：无建议（空数组而非 null）
+	tr := fixture.NewTree(t)
+	tr.NonGitDir("notes")
+	out = runRepoJSON(t, tr.Root)
+	if adv, ok := out["advice"].([]any); !ok || len(adv) != 0 {
+		t.Fatalf("空树 advice = %#v, want []", out["advice"])
 	}
 }

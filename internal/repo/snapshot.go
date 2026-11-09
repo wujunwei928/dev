@@ -2,6 +2,8 @@
 // 采集与分类之间的唯一契约是 Snapshot（仓库状态快照）。
 package repo
 
+import "time"
+
 // Branch 是单个本地分支的推送状态（本地判定）。
 type Branch struct {
 	Name        string `json:"name"`
@@ -32,7 +34,41 @@ type Snapshot struct {
 	HasUpstream bool `json:"hasUpstream"` // 当前分支是否有 upstream
 	Ahead       int  `json:"ahead"`       // 当前分支领先 upstream 的提交数
 
+	CommitCount  int    `json:"commitCount"`  // HEAD 可达提交总数（活跃度参考）
+	LastActivity string `json:"lastActivity"` // 最后活动时间（HEAD 的 committer 时间，RFC3339；零提交为空串）
+	SizeBytes    int64  `json:"sizeBytes"`    // 整个仓库目录（含 .git）的字节数，即删除后真实释放空间
+
 	FetchFailed bool `json:"fetchFailed"` // --fetch 模式下 fetch 失败（⚠ 远程未验证）；不影响归类，默认模式恒为 false
+}
+
+// activityTime 返回 LastActivity 解析后的时间；空串或无法解析返回零值（排序恒排最后）。
+func (s Snapshot) activityTime() time.Time {
+	if s.LastActivity == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s.LastActivity)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// UnpushedCommits 返回全分支未推提交合计：各本地分支 ahead 之和；
+// detached HEAD 的提交不可达任何远程时，HEAD 提交本身按 1 个计。
+func (s Snapshot) UnpushedCommits() int {
+	n := 0
+	for _, b := range s.Branches {
+		n += b.Ahead
+	}
+	if s.Detached && !s.DetachedPushed {
+		n++
+	}
+	return n
+}
+
+// DirtyFiles 返回脏文件数：staged+modified+untracked（不含 stash 条目）。
+func (s Snapshot) DirtyFiles() int {
+	return s.Staged + s.Modified + s.Untracked
 }
 
 // Category 是互斥四类归档，严重度从高到低排列（无远程 > 未推送 > 未提交变更 > 已同步）。
