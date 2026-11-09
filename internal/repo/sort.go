@@ -72,18 +72,11 @@ func sortGroupRepos(repos []Snapshot, c Category, k SortKey) {
 	})
 }
 
-// defaultLess 返回分组 c 的默认排序比较（降序）。
+// defaultLess 返回分组 c 的默认排序比较（降序）；比较函数取自类别描述表
+// （categoryDescs），未知类别退化为按名字升序。
 func defaultLess(c Category) func(a, b Snapshot) bool {
-	switch c {
-	case CategorySynced:
-		return func(a, b Snapshot) bool { return a.SizeBytes > b.SizeBytes }
-	case CategoryUnpushed:
-		return func(a, b Snapshot) bool { return a.UnpushedCommits() > b.UnpushedCommits() }
-	case CategoryDirty:
-		return func(a, b Snapshot) bool { return a.DirtyFiles() > b.DirtyFiles() }
-	case CategoryNoRemote:
-		return func(a, b Snapshot) bool { return a.activityTime().After(b.activityTime()) }
-	default:
-		return func(a, b Snapshot) bool { return a.Name < b.Name }
+	if d, ok := categoryDescs[c]; ok {
+		return d.less
 	}
+	return func(a, b Snapshot) bool { return a.Name < b.Name }
 }

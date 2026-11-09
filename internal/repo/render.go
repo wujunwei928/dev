@@ -14,12 +14,15 @@ type section struct {
 	style *pterm.Style
 }
 
-var sections = map[string]section{
-	"synced":    {"✅", pterm.NewStyle(pterm.Bold, pterm.FgGreen)},
-	"unpushed":  {"⚠️ ", pterm.NewStyle(pterm.Bold, pterm.FgYellow)},
-	"dirty":     {"📝", pterm.NewStyle(pterm.Bold, pterm.FgLightBlue)},
-	"no-remote": {"🚨", pterm.NewStyle(pterm.Bold, pterm.FgRed)},
-}
+// sections 是分组 key 到展示样式的索引，由类别描述表（categoryDescs）派生，
+// 单一事实来源在 snapshot.go。
+var sections = func() map[string]section {
+	m := make(map[string]section, len(categoryDescs))
+	for _, d := range categoryDescs {
+		m[d.key] = section{emoji: d.emoji, style: d.style}
+	}
+	return m
+}()
 
 // containerStyle 是"📦 容器汇总"节样式（非分类组，节序固定在 🚨无远程 之后）。
 var containerStyle = pterm.NewStyle(pterm.Bold, pterm.FgMagenta)

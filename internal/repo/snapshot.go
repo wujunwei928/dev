@@ -2,7 +2,11 @@
 // 采集与分类之间的唯一契约是 Snapshot（仓库状态快照）。
 package repo
 
-import "time"
+import (
+	"time"
+
+	"github.com/pterm/pterm"
+)
 
 // Branch 是单个本地分支的推送状态（本地判定）。
 type Branch struct {
@@ -83,36 +87,63 @@ const (
 	CategorySynced                       // 已同步
 )
 
-// key 是 JSON 输出与脚本消费用的稳定英文标识。
-func (c Category) key() string {
-	switch c {
-	case CategoryNoRemote:
-		return "no-remote"
-	case CategoryUnpushed:
-		return "unpushed"
-	case CategoryDirty:
-		return "dirty"
-	case CategorySynced:
-		return "synced"
-	default:
-		return "unknown"
-	}
+// categoryDesc 是一个类别的完整描述：JSON 标识、中文术语（GLOSSARY.md）、
+// 分组节展示样式与分组内默认排序。key()/String()/defaultLess()/分组节样式
+// 四处 switch 级联统一收敛到这张表（单一事实来源）。
+type categoryDesc struct {
+	key   string       // JSON 输出与脚本消费的稳定英文标识
+	label string       // GLOSSARY.md 定义的中文术语
+	emoji string       // 分组节标题 emoji
+	style *pterm.Style // 分组节标题样式
+	less  func(a, b Snapshot) bool // 分组内默认排序（降序；并列按名字升序由 sortGroupRepos 处理）
 }
 
-// String 返回 GLOSSARY.md 定义的中文术语。
-func (c Category) String() string {
-	switch c {
-	case CategoryNoRemote:
-		return "无远程"
-	case CategoryUnpushed:
-		return "未推送"
-	case CategoryDirty:
-		return "未提交变更"
-	case CategorySynced:
-		return "已同步"
-	default:
-		return "未知"
+// categoryDescs 覆盖全部四个类别；未知类别走各访问器的回退分支。
+var categoryDescs = map[Category]categoryDesc{
+	CategoryNoRemote: {
+		key:   "no-remote",
+		label: "无远程",
+		emoji: "🚨",
+		style: pterm.NewStyle(pterm.Bold, pterm.FgRed),
+		less:  func(a, b Snapshot) bool { return a.activityTime().After(b.activityTime()) },
+	},
+	CategoryUnpushed: {
+		key:   "unpushed",
+		label: "未推送",
+		emoji: "⚠️ ",
+		style: pterm.NewStyle(pterm.Bold, pterm.FgYellow),
+		less:  func(a, b Snapshot) bool { return a.UnpushedCommits() > b.UnpushedCommits() },
+	},
+	CategoryDirty: {
+		key:   "dirty",
+		label: "未提交变更",
+		emoji: "📝",
+		style: pterm.NewStyle(pterm.Bold, pterm.FgLightBlue),
+		less:  func(a, b Snapshot) bool { return a.DirtyFiles() > b.DirtyFiles() },
+	},
+	CategorySynced: {
+		key:   "synced",
+		label: "已同步",
+		emoji: "✅",
+		style: pterm.NewStyle(pterm.Bold, pterm.FgGreen),
+		less:  func(a, b Snapshot) bool { return a.SizeBytes > b.SizeBytes },
+	},
+}
+
+// key 是 JSON 输出与脚本消费用的稳定英文标识（未知类别为 "unknown"）。
+func (c Category) key() string {
+	if d, ok := categoryDescs[c]; ok {
+		return d.key
 	}
+	return "unknown"
+}
+
+// String 返回 GLOSSARY.md 定义的中文术语（未知类别为 "未知"）。
+func (c Category) String() string {
+	if d, ok := categoryDescs[c]; ok {
+		return d.label
+	}
+	return "未知"
 }
 
 // Classify 按严重度互斥归档：无远程 > 未推送 > 未提交变更 > 已同步。
