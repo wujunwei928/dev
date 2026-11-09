@@ -75,6 +75,82 @@ func (tr *Tree) Dirty(name string) string {
 	return repo
 }
 
+// UnpushedBranches 造"多分支未推送"仓库：main 已推送，另有两条无 upstream 的功能分支
+// （feat-new 带本地提交，feat-empty 只是指针），当前分支切回 main 且工作区干净。
+func (tr *Tree) UnpushedBranches(name string) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	tr.git(repo, "checkout", "-b", "feat-new")
+	tr.write(repo, "feat.txt", "功能分支提交\n")
+	tr.git(repo, "add", ".")
+	tr.git(repo, "commit", "-m", "feat work")
+	tr.git(repo, "checkout", "-b", "feat-empty")
+	tr.git(repo, "checkout", "main")
+	return repo
+}
+
+// DetachedSynced 造"已同步的 detached"仓库：detach 在已推送提交上，工作区干净，
+// 分支也全部已推送——detached 本身不构成未推送。
+func (tr *Tree) DetachedSynced(name string) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	tr.git(repo, "checkout", "--detach", "HEAD")
+	return repo
+}
+
+// DetachedUnpushed 造"未推送的 detached"仓库：分支全部已推送，但 detached HEAD
+// 上有一个不可达任何远程的提交——未推送仅由 detached 信号触发。
+func (tr *Tree) DetachedUnpushed(name string) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	tr.git(repo, "checkout", "--detach", "HEAD")
+	tr.write(repo, "detached.txt", "仅存在于 detached HEAD 的提交\n")
+	tr.git(repo, "add", ".")
+	tr.git(repo, "commit", "-m", "detached only")
+	return repo
+}
+
+// EmptyNoRemote 造"零提交×无远程"仓库：init 后从未提交，工作区干净。
+func (tr *Tree) EmptyNoRemote(name string) string {
+	tr.TB.Helper()
+	return tr.emptyRepo(name)
+}
+
+// EmptyRemoteClean 造"零提交×有远程×工作区干净"仓库：init + remote add，无提交无文件。
+// 远程指向不存在的本地路径即可——本地判定不接触网络，零提交仓库也无推送判定。
+func (tr *Tree) EmptyRemoteClean(name string) string {
+	tr.TB.Helper()
+	repo := tr.emptyRepo(name)
+	tr.git(repo, "remote", "add", "origin", filepath.ToSlash(filepath.Join(tr.tmp, "remotes", name+".git")))
+	return repo
+}
+
+// EmptyRemoteDirty 造"零提交×有远程×工作区有文件"仓库：两个 untracked 文件。
+func (tr *Tree) EmptyRemoteDirty(name string) string {
+	tr.TB.Helper()
+	repo := tr.EmptyRemoteClean(name)
+	tr.write(repo, "idea.md", "未提交的想法\n")
+	tr.write(repo, "main.go", "package main\n")
+	return repo
+}
+
+// StashOnly 造"stash 非空、其余干净"仓库：已推送，修改已跟踪文件后 stash。
+func (tr *Tree) StashOnly(name string) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	tr.write(repo, "README.md", "改动待藏\n")
+	tr.git(repo, "stash", "push", "-m", "wip")
+	return repo
+}
+
+// Bare 造一个 bare 仓库目录（Root 直接子级，统计时应跳过并单独计数）。
+func (tr *Tree) Bare(name string) string {
+	tr.TB.Helper()
+	dir := filepath.Join(tr.Root, name)
+	tr.git(tr.Root, "init", "--bare", "-b", "main", dir)
+	return dir
+}
+
 // UnreachableRemote 造"远程不可达"仓库：已推送（本地判定已同步），随后 remote 指向不存在的本地路径。
 // --fetch 模式下 fetch 立即失败（⚠ 远程未验证），归类仍按本地数据（已同步）。
 func (tr *Tree) UnreachableRemote(name string) string {
@@ -117,6 +193,17 @@ func DefaultTree(t *testing.T) string {
 	tr.Dirty("dirty")
 	tr.NonGitDir("notes")
 	return tr.Root
+}
+
+// emptyRepo 在 Root 下建一个零提交仓库（unborn main），不配置远程。
+func (tr *Tree) emptyRepo(name string) string {
+	tr.TB.Helper()
+	dir := filepath.Join(tr.Root, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		tr.TB.Fatalf("创建仓库目录失败: %v", err)
+	}
+	tr.git(dir, "init", "-b", "main")
+	return dir
 }
 
 // initRepo 在 Root 下建一个有单次提交的仓库（main 分支），不配置远程。

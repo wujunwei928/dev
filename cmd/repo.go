@@ -44,7 +44,7 @@ fetch 失败仅打 ⚠ 远程未验证 标记，不改变归类。只统计不�
 				fetchFailed = repo.FetchRoot(root)
 			}
 
-			snapshots, nonGit, err := repo.Scan(root)
+			snapshots, nonGit, bare, err := repo.Scan(root)
 			if err != nil {
 				return err
 			}
@@ -53,7 +53,7 @@ fetch 失败仅打 ⚠ 远程未验证 标记，不改变归类。只统计不�
 					snapshots[i].FetchFailed = true
 				}
 			}
-			report := repo.BuildReport(root, snapshots, nonGit)
+			report := repo.BuildReport(root, snapshots, nonGit, bare)
 
 			if jsonOut {
 				encoder := json.NewEncoder(cmd.OutOrStdout())
