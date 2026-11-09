@@ -22,6 +22,8 @@ func NewCmdRepo() *cobra.Command {
 		Short: "统计目录下 git 仓库状态（磁盘清理前的安全分类）",
 		Long: `统计目标目录（默认当前目录）直接子级的 git 仓库状态，
 按 无远程 > 未推送 > 未提交变更 > 已同步 互斥归档并分组输出。
+容器目录（本身非 git、子目录含仓库）自动下钻一层：红牌子子仓库带 容器/ 前缀
+逐条列出，已同步子仓库仅在容器汇总计数。
 默认本地判定（离线可用）。只统计，不做任何修改。`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -34,11 +36,11 @@ func NewCmdRepo() *cobra.Command {
 				return err
 			}
 
-			snapshots, nonGit, err := repo.Scan(root)
+			scan, err := repo.Scan(root)
 			if err != nil {
 				return err
 			}
-			report := repo.BuildReport(root, snapshots, nonGit)
+			report := repo.BuildReport(root, scan)
 
 			if jsonOut {
 				encoder := json.NewEncoder(cmd.OutOrStdout())

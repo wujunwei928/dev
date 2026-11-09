@@ -208,3 +208,87 @@ func TestRepoCmdJSONEmptyGroups(t *testing.T) {
 	wantInt(t, "no-remote count", group(t, out, "no-remote")["count"], 1)
 	wantInt(t, "nonGit count", out["nonGit"].(map[string]any)["count"], 0)
 }
+
+// containersOf 取"📦 容器汇总"数组。
+func containersOf(t *testing.T, out map[string]any) []map[string]any {
+	t.Helper()
+	raw, ok := out["containers"].([]any)
+	if !ok {
+		t.Fatalf("输出缺少 containers 数组: %#v", out["containers"])
+	}
+	conts := make([]map[string]any, 0, len(raw))
+	for _, c := range raw {
+		m, ok := c.(map[string]any)
+		if !ok {
+			t.Fatalf("容器汇总不是对象: %#v", c)
+		}
+		conts = append(conts, m)
+	}
+	return conts
+}
+
+// 接缝 A（容器下钻）：两层结构产出"📦 容器汇总"节（容器/子仓库数/无远程/未推提交/脏文件）；
+// 容器内红牌子仓库以 容器/仓库 前缀进对应分类节；已同步子仓库只在容器汇总计数不逐条列出。
+func TestRepoCmdContainerDrilldown(t *testing.T) {
+	root := fixture.ContainerTree(t)
+	out := runRepoJSON(t, root)
+
+	// 📦容器汇总：唯一容器 xcx，子仓库 4、无远程 1、未推提交 1、脏文件 3
+	conts := containersOf(t, out)
+	if len(conts) != 1 {
+		t.Fatalf("容器数 = %d, want 1: %v", len(conts), conts)
+	}
+	c := conts[0]
+	if c["name"] != "xcx" {
+		t.Fatalf("容器 name = %v, want xcx", c["name"])
+	}
+	wantInt(t, "container repos", c["repos"], 4)
+	wantInt(t, "container noRemote", c["noRemote"], 1)
+	wantInt(t, "container unpushedCommits", c["unpushedCommits"], 1)
+	wantInt(t, "container dirtyFiles", c["dirtyFiles"], 3)
+
+	// ✅已同步：仅顶层 top-synced；容器内已同步子仓库不逐条出现
+	g := group(t, out, "synced")
+	wantInt(t, "synced count", g["count"], 1)
+	repos := reposOf(t, g)
+	if len(repos) != 1 || repos[0]["name"] != "top-synced" {
+		t.Fatalf("synced 条目 = %v, want 仅 top-synced", repos)
+	}
+
+	// 🚨无远程：子仓库带容器前缀
+	g = group(t, out, "no-remote")
+	wantInt(t, "no-remote count", g["count"], 1)
+	if s := reposOf(t, g)[0]; s["name"] != "xcx/app-local" {
+		t.Fatalf("no-remote 条目 name = %v, want xcx/app-local", s["name"])
+	}
+
+	// ⚠️未推送：子仓库领先 1
+	g = group(t, out, "unpushed")
+	wantInt(t, "unpushed count", g["count"], 1)
+	s := reposOf(t, g)[0]
+	if s["name"] != "xcx/app-ahead" {
+		t.Fatalf("unpushed 条目 name = %v, want xcx/app-ahead", s["name"])
+	}
+	wantInt(t, "unpushed ahead", s["ahead"], 1)
+
+	// 📝未提交变更：子仓库 staged/modified/untracked 各 1
+	g = group(t, out, "dirty")
+	wantInt(t, "dirty count", g["count"], 1)
+	s = reposOf(t, g)[0]
+	if s["name"] != "xcx/app-dirty" {
+		t.Fatalf("dirty 条目 name = %v, want xcx/app-dirty", s["name"])
+	}
+	wantInt(t, "dirty staged", s["staged"], 1)
+	wantInt(t, "dirty modified", s["modified"], 1)
+	wantInt(t, "dirty untracked", s["untracked"], 1)
+
+	// 📌非git目录：容器 xcx 归容器汇总，不再按非 git 目录计
+	nonGit, ok := out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	wantInt(t, "nonGit count", nonGit["count"], 1)
+	if want := []any{"notes"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+}
