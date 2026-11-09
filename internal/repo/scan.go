@@ -38,27 +38,22 @@ type ScanResult struct {
 	Containers []Container // 容器目录
 }
 
-// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
-// 更深层级时本身非 git 但子树（深度内）含仓库的顶层目录视为容器，
-// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；其余顶层目录计入 nonGit。
-// 不进入任何仓库内部。只统计，不做任何修改。输出按名字排序保证确定。
-func Scan(root string, depth int) (ScanResult, error) {
-	var res ScanResult
+// containerPlan 是发现阶段的一个容器规划：顶层目录名 + 子树内发现的仓库。
+type containerPlan struct {
+	name  string
+	repos []foundRepo
+}
+
+// discoverAll 发现 root 下至多 depth 层的仓库与容器规划，Scan 与 FetchRoot
+// 共用同一发现逻辑（保证 fetch 与统计看到同一批仓库）。只做文件系统判断，不调 git。
+func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit []string, err error) {
 	if depth < 1 {
 		depth = 1
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return res, fmt.Errorf("读取目录 %s: %w", root, err)
+		return nil, nil, nil, fmt.Errorf("读取目录 %s: %w", root, err)
 	}
-
-	// 发现阶段：只做文件系统判断，不调 git。
-	var top []foundRepo
-	type containerPlan struct {
-		name  string
-		repos []foundRepo
-	}
-	var plans []containerPlan
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -74,11 +69,25 @@ func Scan(root string, depth int) (ScanResult, error) {
 			discover(dir, name, depth-1, &subs)
 		}
 		if len(subs) == 0 {
-			res.NonGit = append(res.NonGit, name)
+			nonGit = append(nonGit, name)
 			continue
 		}
 		plans = append(plans, containerPlan{name: name, repos: subs})
 	}
+	return top, plans, nonGit, nil
+}
+
+// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
+// 更深层级时本身非 git 但子树（深度内）含仓库的顶层目录视为容器，
+// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；其余顶层目录计入 nonGit。
+// 不进入任何仓库内部。只统计，不做任何修改。输出按名字排序保证确定。
+func Scan(root string, depth int) (ScanResult, error) {
+	var res ScanResult
+	top, plans, nonGit, err := discoverAll(root, depth)
+	if err != nil {
+		return res, err
+	}
+	res.NonGit = nonGit
 
 	// 采集阶段：全部仓库并发快照（顶层 + 容器子仓库），顺序与发现顺序一致。
 	all := append([]foundRepo{}, top...)
