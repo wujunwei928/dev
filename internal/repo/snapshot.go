@@ -14,6 +14,7 @@ type Snapshot struct {
 	Staged      int    `json:"staged"`
 	Modified    int    `json:"modified"`
 	Untracked   int    `json:"untracked"`
+	FetchFailed bool   `json:"fetchFailed"` // --fetch 模式下 fetch 失败（⚠ 远程未验证）；不影响归类，默认模式恒为 false
 }
 
 // Category 是互斥四类归档，严重度从高到低排列（无远程 > 未推送 > 未提交变更 > 已同步）。
