@@ -21,7 +21,7 @@ type Summary struct {
 	Containers    int   `json:"containers"`    // 容器目录数
 	NonGitDirs    int   `json:"nonGitDirs"`    // 非 git 顶层目录数
 	TotalBytes    int64 `json:"totalBytes"`    // 总占用：顶层条目合计（仓库+容器+bare+非git，容器子仓库不双计）
-	FreeableBytes int64 `json:"freeableBytes"` // 可释放空间：已同步组合计
+	FreeableBytes int64 `json:"freeableBytes"` // 可释放空间：已同步仓库合计（GLOSSARY 不限层级，含容器内被抑制的已同步子仓库）
 }
 
 // Group 是一个分类节。Groups 数组按固定节序排列，空组也保留（计数 0）。
@@ -41,6 +41,7 @@ type ContainerStat struct {
 	UnpushedCommits int    `json:"unpushedCommits"` // 未推提交合计（全分支口径）
 	DirtyFiles      int    `json:"dirtyFiles"`      // 脏文件合计（staged+modified+untracked）
 	FetchUnverified int    `json:"fetchUnverified"` // fetch 失败子仓库数（⚠ 远程未验证；含被抑制不逐条列出的已同步子仓库）
+	SyncedBytes     int64  `json:"syncedBytes"`     // 已同步子仓库大小合计（并入可释放空间口径）
 	SizeBytes       int64  `json:"sizeBytes"`       // 容器整个目录（含全部子仓库）的字节数
 }
 
@@ -56,7 +57,8 @@ var groupOrder = []Category{CategorySynced, CategoryUnpushed, CategoryDirty, Cat
 // BuildReport 对扫描结果做互斥归档并按固定节序组装报告，sortKey 决定分组内排序
 // （SortDefault 时各组用默认键，见 sortGroupRepos）。
 // 容器内红牌子仓库以 "容器/仓库" 前缀进对应分类节；
-// 已同步子仓库只在容器汇总计数，不逐条列出（GLOSSARY.md 容器目录）。
+// 已同步子仓库只在容器汇总计数，不逐条列出（GLOSSARY.md 容器目录），
+// 其大小并入可释放空间（GLOSSARY：已同步类仓库合计，不限层级）。
 // bare 是跳过计数的 bare 仓库数（见 ScanResult.Bare）。
 func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 	byCategory := make(map[Category][]Snapshot)
@@ -66,6 +68,8 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 		add(Classify(s), s)
 	}
 
+	// 可释放空间 = 已同步仓库合计：容器内被抑制的已同步子仓库 + 顶层已同步组（下方分组循环）。
+	var freeable int64
 	containers := make([]ContainerStat, 0)
 	subRepos := 0
 	for _, cont := range res.Containers {
@@ -81,6 +85,9 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 			}
 			if cat := Classify(s); cat != CategorySynced {
 				add(cat, s) // 红牌子仓库逐条列出；已同步子仓库仅计数
+			} else {
+				stat.SyncedBytes += s.SizeBytes
+				freeable += s.SizeBytes
 			}
 		}
 		subRepos += len(cont.Repos)
@@ -88,7 +95,6 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 	}
 
 	groups := make([]Group, 0, len(groupOrder))
-	var freeable int64
 	for _, c := range groupOrder {
 		repos := byCategory[c]
 		if repos == nil {
@@ -149,8 +155,8 @@ func buildAdvice(groups []Group, containers []ContainerStat, freeable int64) []s
 	if g := byKey["dirty"]; g.Count > 0 {
 		advice = append(advice, fmt.Sprintf("未提交变更仓库 %d 个，清理前先 commit 或 stash", g.Count))
 	}
-	if g := byKey["synced"]; g.Count > 0 {
-		advice = append(advice, fmt.Sprintf("已同步组可释放 %s，删除前可先 --fetch 验证远程仍在", HumanBytes(freeable)))
+	if freeable > 0 { // 顶层已同步组或容器内已同步子仓库任一非空即提示（可释放口径不限层级）
+		advice = append(advice, fmt.Sprintf("已同步仓库可释放 %s，删除前可先 --fetch 验证远程仍在", HumanBytes(freeable)))
 	}
 	return advice
 }

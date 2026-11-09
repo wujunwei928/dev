@@ -30,10 +30,10 @@ var adviceStyle = pterm.NewStyle(pterm.Bold, pterm.FgCyan)
 // RenderReport 以 pterm 分组表格渲染报告
 // （✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程 → 📦容器汇总 → 📌非git目录 → 💡建议，
 // bare 仓库仅按跳过计数追加一行）。顶部汇总行给出仓库总数、总占用（顶层条目合计）与
-// 可释放空间（已同步组合计，GLOSSARY.md）。
+// 可释放空间（已同步仓库合计，GLOSSARY.md 不限层级：含容器内不逐条列出的已同步子仓库）。
 func RenderReport(r Report) {
 	s := r.Summary
-	pterm.Info.Printfln("扫描 %s：仓库 %d 个（一级 %d、容器 %d 个内 %d），非 git 目录 %d 个；总占用 %s，可释放 %s（已同步组）",
+	pterm.Info.Printfln("扫描 %s：仓库 %d 个（一级 %d、容器 %d 个内 %d），非 git 目录 %d 个；总占用 %s，可释放 %s（已同步仓库合计）",
 		r.Root, s.Repos, s.Repos-s.SubRepos, s.Containers, s.SubRepos, s.NonGitDirs,
 		HumanBytes(s.TotalBytes), HumanBytes(s.FreeableBytes))
 
@@ -68,7 +68,7 @@ func RenderReport(r Report) {
 	pterm.Println()
 	pterm.Println(containerStyle.Sprint("📦容器汇总（" + strconv.Itoa(len(r.Containers)) + "）"))
 	if len(r.Containers) > 0 {
-		data := pterm.TableData{{"容器", "子仓库", "无远程", "未推提交", "脏文件", "远程未验证", "大小"}}
+		data := pterm.TableData{{"容器", "子仓库", "无远程", "未推提交", "脏文件", "远程未验证", "已同步大小", "大小"}}
 		for _, c := range r.Containers {
 			data = append(data, []string{
 				c.Name,
@@ -77,6 +77,7 @@ func RenderReport(r Report) {
 				strconv.Itoa(c.UnpushedCommits),
 				strconv.Itoa(c.DirtyFiles),
 				strconv.Itoa(c.FetchUnverified),
+				HumanBytes(c.SyncedBytes),
 				HumanBytes(c.SizeBytes),
 			})
 		}

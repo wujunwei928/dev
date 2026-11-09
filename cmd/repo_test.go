@@ -752,9 +752,51 @@ func TestRepoCmdJSONSummary(t *testing.T) {
 			sum["totalBytes"], wantTotal)
 	}
 
-	// 可释放空间 = 已同步组合计（仅 top-synced；容器内已同步子仓库不逐条列出）
-	freeable := int64(findRepo(t, out, "synced", "top-synced")["sizeBytes"].(float64))
-	wantInt64(t, "summary freeableBytes（已同步组合计）", sum["freeableBytes"], freeable)
+	// 可释放空间 = 已同步仓库合计，不限层级（GLOSSARY）：顶层已同步组 + 容器内
+	// 被抑制不逐条列出的已同步子仓库（xcx/app-clean），容器汇总给出已同步大小。
+	topSynced := int64(findRepo(t, out, "synced", "top-synced")["sizeBytes"].(float64))
+	syncedInContainer := int64(conts[0]["syncedBytes"].(float64))
+	if syncedInContainer <= 0 {
+		t.Fatalf("容器 syncedBytes = %v, want > 0（app-clean 已同步）", conts[0]["syncedBytes"])
+	}
+	wantInt64(t, "summary freeableBytes（已同步仓库合计，不限层级）",
+		sum["freeableBytes"], topSynced+syncedInContainer)
+}
+
+// 接缝 A（可释放空间口径）：FreeableBytes 含容器内被抑制的已同步子仓库——
+// 精确等式 freeable = 顶层已同步组大小合计 + 各容器已同步大小合计；红牌子子仓库不参与。
+func TestRepoCmdFreeableIncludesContainerSynced(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("a")
+	tr.CleanSynced("a/sync-1")
+	tr.CleanSynced("a/sync-2")
+	tr.Dirty("a/dirty-1") // 红牌子子仓库：计入容器脏文件，不计入已同步大小
+	tr.Container("b")
+	tr.CleanSynced("b/sync-3")
+	tr.CleanSynced("top-synced")
+	out := runRepoJSON(t, tr.Root)
+
+	// 顶层已同步组仅 top-synced（容器内已同步子仓库被抑制不逐条列出）
+	g := group(t, out, "synced")
+	wantInt(t, "synced count", g["count"], 1)
+	want := int64(findRepo(t, out, "synced", "top-synced")["sizeBytes"].(float64))
+
+	conts := containersOf(t, out)
+	if len(conts) != 2 {
+		t.Fatalf("容器数 = %d, want 2: %v", len(conts), conts)
+	}
+	for _, c := range conts {
+		n := int64(c["syncedBytes"].(float64))
+		if n <= 0 {
+			t.Fatalf("容器 %v syncedBytes = %v, want > 0", c["name"], c["syncedBytes"])
+		}
+		if n > int64(c["sizeBytes"].(float64)) {
+			t.Fatalf("容器 %v syncedBytes %d 超过容器总大小 %d", c["name"], n, c["sizeBytes"])
+		}
+		want += n
+	}
+	sum := summaryOf(t, out)
+	wantInt64(t, "summary freeableBytes（顶层组 + 各容器已同步大小）", sum["freeableBytes"], want)
 }
 
 // wantInt64 是 wantInt 的 int64 版（大小字节数超出 float64 精度前足够用）。
@@ -942,7 +984,7 @@ func TestRepoCmdAdvice(t *testing.T) {
 		"无远程仓库 1 个",
 		"容器 xcx 有 1 个未推提交，清理前先处理",
 		"未提交变更仓库 1 个",
-		"已同步组可释放",
+		"已同步仓库可释放",
 		"--fetch 验证远程仍在",
 	} {
 		if !strings.Contains(joined, want) {
