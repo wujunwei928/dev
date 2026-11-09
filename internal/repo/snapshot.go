@@ -9,6 +9,7 @@ type Branch struct {
 	Name        string `json:"name"`
 	HasUpstream bool   `json:"hasUpstream"` // upstream 配置存在且 remote-tracking 引用未消失（gone 视为无）
 	Ahead       int    `json:"ahead"`       // 领先 upstream 的提交数
+	Behind      int    `json:"behind"`      // 落后 upstream 的提交数（远程已接收而本地未拉的提交）
 }
 
 // Snapshot 是单个 git 仓库的状态快照，采集与分类的唯一契约。
@@ -33,6 +34,7 @@ type Snapshot struct {
 	// 分类判定一律用上面的全分支口径字段，不读这两个。
 	HasUpstream bool `json:"hasUpstream"` // 当前分支是否有 upstream
 	Ahead       int  `json:"ahead"`       // 当前分支领先 upstream 的提交数
+	Behind      int  `json:"behind"`      // 落后数合计：各有 upstream 分支的 behind 之和（行内附加标记，不影响归类）
 
 	CommitCount  int    `json:"commitCount"`  // HEAD 可达提交总数（活跃度参考）
 	LastActivity string `json:"lastActivity"` // 最后活动时间（HEAD 的 committer 时间，RFC3339；零提交为空串）

@@ -200,6 +200,36 @@ func (tr *Tree) UnreachableRemoteDirty(name string) string {
 	return repo
 }
 
+// Behind 造"落后 n"仓库：已推送后追加 n 个提交并推上去，再把本地 main 重置回
+// 推送前的位置——本地领先 0、落后 n，工作区干净（本地判定已同步，仅带落后标记）。
+func (tr *Tree) Behind(name string, n int) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	for i := 0; i < n; i++ {
+		tr.write(repo, fmt.Sprintf("remote-%d.txt", i), "远程新提交\n")
+		tr.git(repo, "add", ".")
+		tr.git(repo, "commit", "-m", fmt.Sprintf("remote %d", i))
+	}
+	tr.git(repo, "push", "origin", "main")
+	tr.git(repo, "reset", "--hard", fmt.Sprintf("HEAD~%d", n))
+	return repo
+}
+
+// BehindBranches 造"多分支落后"仓库：main 与 feat 各落后 1
+// （仓库级 behind 累计口径 = 各有 upstream 分支的 behind 之和）。
+func (tr *Tree) BehindBranches(name string) string {
+	tr.TB.Helper()
+	repo := tr.Behind(name, 1) // main 落后 1
+	tr.git(repo, "checkout", "-b", "feat")
+	tr.write(repo, "feat.txt", "功能分支提交\n")
+	tr.git(repo, "add", ".")
+	tr.git(repo, "commit", "-m", "feat work")
+	tr.git(repo, "push", "-u", "origin", "feat")
+	tr.git(repo, "reset", "--hard", "HEAD~1") // feat 落后 1
+	tr.git(repo, "checkout", "main")
+	return repo
+}
+
 // RemoteBranchDeleted 造"远程分支已消失"仓库：已推送（本地缓存仍显示已同步），
 // 随后在裸 origin 上删除 main 引用。任何 fetch --prune 都会修剪掉过期的
 // remote-tracking 引用使判定变为未推送，是"是否真的执行了 fetch"的行为探针。

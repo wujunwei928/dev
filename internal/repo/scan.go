@@ -297,8 +297,11 @@ func (s *Snapshot) fillBranches(dir string) {
 		if track == "gone" {
 			b.HasUpstream = false
 		}
-		b.Ahead = parseAhead(track)
+		b.Ahead, b.Behind = parseTrack(track)
 		s.Branches = append(s.Branches, b)
+		if b.HasUpstream {
+			s.Behind += b.Behind // 落后只对有 upstream 的分支有意义，累计为仓库级标记
+		}
 		if !s.Detached && b.Name == s.Branch {
 			s.HasUpstream, s.Ahead = b.HasUpstream, b.Ahead
 		}
@@ -336,17 +339,23 @@ func (s *Snapshot) fillStash(dir string) {
 	}
 }
 
-// parseAhead 解析 track 形如 "ahead 3"、"behind 2"、"ahead 1, behind 2"。
-func parseAhead(track string) int {
+// parseTrack 解析 track 形如 "ahead 3"、"behind 2"、"ahead 1, behind 2"，
+// 返回领先与落后提交数（未提及或 gone 均为 0）。
+func parseTrack(track string) (ahead, behind int) {
 	for _, part := range strings.Split(track, ",") {
-		if n, ok := strings.CutPrefix(strings.TrimSpace(part), "ahead "); ok {
-			count, err := strconv.Atoi(strings.TrimSpace(n))
-			if err == nil {
-				return count
+		part = strings.TrimSpace(part)
+		if n, ok := strings.CutPrefix(part, "ahead "); ok {
+			if count, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+				ahead = count
+			}
+		}
+		if n, ok := strings.CutPrefix(part, "behind "); ok {
+			if count, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+				behind = count
 			}
 		}
 	}
-	return 0
+	return ahead, behind
 }
 
 // gitOut 在 dir 下执行 git 子命令，返回标准输出。

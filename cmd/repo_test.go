@@ -676,6 +676,47 @@ func TestRepoCmdJSONRepoMetrics(t *testing.T) {
 	}
 }
 
+// 接缝 A（spec 故事 24）：behind 落后数——%(upstream:track) 的 behind 值被解析并
+// 在仓库与分支层输出（JSON 同构字段）；落后不影响归类（已推送且干净仍归已同步）。
+func TestRepoCmdBehindCount(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Behind("lagging", 2)   // main 落后 2：已同步组，仅多一个落后标记
+	tr.CleanSynced("current") // 落后 0
+	out := runRepoJSON(t, tr.Root)
+
+	// lagging：仓库层 behind=2；分支层 main behind=2、ahead=0
+	lag := findRepo(t, out, "synced", "lagging")
+	wantInt(t, "lagging behind", lag["behind"], 2)
+	for _, b := range branchesOf(t, lag) {
+		if b["name"] == "main" {
+			wantInt(t, "lagging main behind", b["behind"], 2)
+			wantInt(t, "lagging main ahead", b["ahead"], 0)
+		}
+	}
+
+	// current：behind=0（字段存在且为零）
+	cur := findRepo(t, out, "synced", "current")
+	wantInt(t, "current behind", cur["behind"], 0)
+}
+
+// 接缝 A（spec 故事 24）：behind 累计口径——仓库层 behind 为各有 upstream 分支的
+// 落后数之和（main 落后 1 + feat 落后 1 = 2）。
+func TestRepoCmdBehindAccumulates(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.BehindBranches("multi-lag")
+	out := runRepoJSON(t, tr.Root)
+
+	s := findRepo(t, out, "synced", "multi-lag")
+	wantInt(t, "multi-lag behind", s["behind"], 2)
+	byName := map[string]map[string]any{}
+	for _, b := range branchesOf(t, s) {
+		byName[b["name"].(string)] = b
+	}
+	for _, name := range []string{"main", "feat"} {
+		wantInt(t, "multi-lag "+name+" behind", byName[name]["behind"], 1)
+	}
+}
+
 // summaryOf 取顶部汇总块。
 func summaryOf(t *testing.T, out map[string]any) map[string]any {
 	t.Helper()

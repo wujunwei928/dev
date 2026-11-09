@@ -124,7 +124,9 @@ func repoLabel(snap Snapshot) string {
 	return snap.Name
 }
 
-// pushState 渲染"领先"列的全分支推送明细：每条未推送分支一个标记（name+N / name无upstream）。
+// pushState 渲染"领先"列的全分支推送明细：每条未推送分支一个标记（name+N / name无upstream），
+// 末尾追加仓库级落后标记（"落后 N"，spec 故事 24 的行内附加标记，与 stash 列同风格的
+// 确定性事实；behind=0 不显示）。
 func pushState(s Snapshot) string {
 	if !s.HasRemote {
 		return "-"
@@ -143,6 +145,9 @@ func pushState(s Snapshot) string {
 		case b.Ahead > 0:
 			parts = append(parts, b.Name+"+"+strconv.Itoa(b.Ahead))
 		}
+	}
+	if s.Behind > 0 {
+		parts = append(parts, "落后 "+strconv.Itoa(s.Behind))
 	}
 	if len(parts) == 0 {
 		return "0"
