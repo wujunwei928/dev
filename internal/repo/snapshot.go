@@ -3,6 +3,7 @@
 package repo
 
 import (
+	"strings"
 	"time"
 
 	"github.com/pterm/pterm"
@@ -40,23 +41,44 @@ type Snapshot struct {
 	Ahead       int  `json:"ahead"`       // 当前分支领先 upstream 的提交数
 	Behind      int  `json:"behind"`      // 落后数合计：各有 upstream 分支的 behind 之和（行内附加标记，不影响归类）
 
-	CommitCount  int    `json:"commitCount"`  // HEAD 可达提交总数（活跃度参考）
-	LastActivity string `json:"lastActivity"` // 最后活动时间（HEAD 的 committer 时间，RFC3339；零提交为空串）
-	SizeBytes    int64  `json:"sizeBytes"`    // 整个仓库目录（含 .git）的字节数，即删除后真实释放空间
+	CommitCount  int          `json:"commitCount"`  // HEAD 可达提交总数（活跃度参考）
+	LastActivity ActivityTime `json:"lastActivity"` // 最后活动时间（HEAD 的 committer 时间；零提交为零值，JSON 序列化为空串）
+	SizeBytes    int64        `json:"sizeBytes"`    // 整个仓库目录（含 .git）的字节数，即删除后真实释放空间
 
 	FetchFailed bool `json:"fetchFailed"` // --fetch 模式下 fetch 失败（⚠ 远程未验证）；不影响归类，默认模式恒为 false
 }
 
-// activityTime 返回 LastActivity 解析后的时间；空串或无法解析返回零值（排序恒排最后）。
-func (s Snapshot) activityTime() time.Time {
-	if s.LastActivity == "" {
-		return time.Time{}
+// ActivityTime 是最后活动时间的内存表示：存 time.Time，JSON 序列化保持既有
+// 字符串契约（RFC3339；零值为空串——零提交仓库无活动，非 time.Time 默认时间戳）。
+type ActivityTime time.Time
+
+// MarshalJSON 序列化为 RFC3339 字符串；零值为空串。
+func (t ActivityTime) MarshalJSON() ([]byte, error) {
+	tt := time.Time(t)
+	if tt.IsZero() {
+		return []byte(`""`), nil
 	}
-	t, err := time.Parse(time.RFC3339, s.LastActivity)
+	return []byte(`"` + tt.Format(time.RFC3339) + `"`), nil
+}
+
+// UnmarshalJSON 解析 RFC3339 字符串；空串与 null 为零值（与 MarshalJSON 对称，可无损往返）。
+func (t *ActivityTime) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(string(b), `"`)
+	if s == "" || s == "null" {
+		*t = ActivityTime{}
+		return nil
+	}
+	tt, err := time.Parse(time.RFC3339, s)
 	if err != nil {
-		return time.Time{}
+		return err
 	}
-	return t
+	*t = ActivityTime(tt)
+	return nil
+}
+
+// activityTime 返回最后活动时间；零提交仓库为零值（排序恒排最后）。
+func (s Snapshot) activityTime() time.Time {
+	return time.Time(s.LastActivity)
 }
 
 // UnpushedCommits 返回全分支未推提交合计：各本地分支 ahead 之和；

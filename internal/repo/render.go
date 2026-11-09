@@ -107,16 +107,16 @@ func RenderReport(r Report) {
 	}
 }
 
-// FormatActivity 渲染"活动"列：当年 MM-DD、跨年 YYYY-MM（定案时间格式）、无提交 "-"。
-func FormatActivity(rfc3339 string, now time.Time) string {
-	t := (Snapshot{LastActivity: rfc3339}).activityTime()
-	if t.IsZero() {
+// FormatActivity 渲染"活动"列：当年 MM-DD、跨年 YYYY-MM（定案时间格式）、无提交（零值）"-"。
+func FormatActivity(t ActivityTime, now time.Time) string {
+	at := time.Time(t)
+	if at.IsZero() {
 		return "-"
 	}
-	if t.Year() == now.Year() {
-		return t.Format("01-02")
+	if at.Year() == now.Year() {
+		return at.Format("01-02")
 	}
-	return t.Format("2006-01")
+	return at.Format("2006-01")
 }
 
 // repoLabel 渲染仓库列：--fetch 模式下 fetch 失败的仓库追加 ⚠ 远程未验证 行内标记，

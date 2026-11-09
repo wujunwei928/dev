@@ -322,7 +322,7 @@ func (s *Snapshot) fillCommitStats(dir string) {
 	}
 	if out, err := gitOut(dir, "show", "-s", "--format=%cI", "HEAD"); err == nil {
 		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(out)); err == nil {
-			s.LastActivity = t.Format(time.RFC3339)
+			s.LastActivity = ActivityTime(t)
 		}
 	}
 }

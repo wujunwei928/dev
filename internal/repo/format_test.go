@@ -1,6 +1,7 @@
 package repo_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -69,11 +70,42 @@ func TestFormatActivity(t *testing.T) {
 		{in: "2026-11-09T09:30:00+08:00", want: "11-09"},
 		{in: "2020-05-01T12:00:00+08:00", want: "2020-05"},
 		{in: "", want: "-"},
-		{in: "garbage", want: "-"}, // 无法解析按无活动处理
+		{in: "garbage", want: "-"}, // 无法解析（零值）按无活动处理
 	}
 	for _, tt := range tests {
-		if got := repo.FormatActivity(tt.in, now); got != tt.want {
+		at, _ := time.Parse(time.RFC3339, tt.in)
+		if got := repo.FormatActivity(repo.ActivityTime(at), now); got != tt.want {
 			t.Fatalf("FormatActivity(%q) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+// 接缝 B（LastActivity 内存类型）：ActivityTime 的 JSON 契约——RFC3339 字符串、
+// 零值（零提交仓库）序列化为空串，可无损往返（脚本消费方反序列化不报错）。
+func TestActivityTimeJSON(t *testing.T) {
+	// 非零：RFC3339 字符串（保留原时区偏移，与既有输出格式一致）
+	at := repo.ActivityTime(time.Date(2020, 5, 1, 12, 0, 0, 0, time.FixedZone("", 8*3600)))
+	b, err := json.Marshal(at)
+	if err != nil {
+		t.Fatalf("marshal 失败: %v", err)
+	}
+	if want := `"2020-05-01T12:00:00+08:00"`; string(b) != want {
+		t.Fatalf("ActivityTime JSON = %s, want %s", b, want)
+	}
+	var back repo.ActivityTime
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("unmarshal 失败: %v", err)
+	}
+	if !time.Time(back).Equal(time.Time(at)) {
+		t.Fatalf("往返不等: %v != %v", time.Time(back), time.Time(at))
+	}
+
+	// 零值：空串而非 time.Time 默认的 "0001-01-01T00:00:00Z"
+	b, err = json.Marshal(repo.ActivityTime{})
+	if err != nil || string(b) != `""` {
+		t.Fatalf("零值 JSON = %s, %v; want \"\"", b, err)
+	}
+	if err := json.Unmarshal([]byte(`""`), &back); err != nil || !time.Time(back).IsZero() {
+		t.Fatalf("空串反序列化 = %v, %v; want 零值", time.Time(back), err)
 	}
 }
