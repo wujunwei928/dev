@@ -36,15 +36,16 @@ func RenderReport(r Report) {
 			continue
 		}
 
-		data := pterm.TableData{{"仓库", "分支", "领先", "暂存", "修改", "未跟踪"}}
+		data := pterm.TableData{{"仓库", "分支", "领先", "暂存", "修改", "未跟踪", "stash"}}
 		for _, snap := range g.Repos {
 			data = append(data, []string{
 				snap.Name,
-				snap.Branch,
+				branchLabel(snap),
 				pushState(snap),
 				strconv.Itoa(snap.Staged),
 				strconv.Itoa(snap.Modified),
 				strconv.Itoa(snap.Untracked),
+				strconv.Itoa(snap.Stash),
 			})
 		}
 		if err := pterm.DefaultTable.WithHasHeader().WithData(data).Render(); err != nil {
@@ -56,19 +57,44 @@ func RenderReport(r Report) {
 	nonGit := pterm.NewStyle(pterm.Bold, pterm.FgGray).Sprint("📌非git目录（" + strconv.Itoa(r.NonGit.Count) + "）")
 	if r.NonGit.Count == 0 {
 		pterm.Println(nonGit)
-		return
+	} else {
+		pterm.Println(nonGit + "：" + strings.Join(r.NonGit.Dirs, "、"))
 	}
-	pterm.Println(nonGit + "：" + strings.Join(r.NonGit.Dirs, "、"))
+	if r.Bare > 0 {
+		pterm.Println(pterm.NewStyle(pterm.FgGray).Sprint("bare 仓库（" + strconv.Itoa(r.Bare) + "）已跳过"))
+	}
 }
 
-// pushState 渲染"领先"列：无远程记 -，未设 upstream 记 无upstream。
+// pushState 渲染"领先"列的全分支推送明细：每条未推送分支一个标记（name+N / name无upstream）。
 func pushState(s Snapshot) string {
-	switch {
-	case !s.HasRemote:
+	if !s.HasRemote {
 		return "-"
-	case !s.HasUpstream:
-		return "无upstream"
-	default:
-		return strconv.Itoa(s.Ahead)
 	}
+	if s.ZeroCommits {
+		return "空仓库"
+	}
+	var parts []string
+	if s.Detached && !s.DetachedPushed {
+		parts = append(parts, "HEAD未推送")
+	}
+	for _, b := range s.Branches {
+		switch {
+		case !b.HasUpstream:
+			parts = append(parts, b.Name+"无upstream")
+		case b.Ahead > 0:
+			parts = append(parts, b.Name+"+"+strconv.Itoa(b.Ahead))
+		}
+	}
+	if len(parts) == 0 {
+		return "0"
+	}
+	return strings.Join(parts, "、")
+}
+
+// branchLabel 渲染"分支"列：detached HEAD 显示 detached@短哈希。
+func branchLabel(s Snapshot) string {
+	if s.Detached {
+		return "detached@" + s.Branch
+	}
+	return s.Branch
 }

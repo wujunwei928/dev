@@ -5,6 +5,7 @@ type Report struct {
 	Root   string        `json:"root"`
 	Groups []Group       `json:"groups"`
 	NonGit NonGitSummary `json:"nonGit"`
+	Bare   int           `json:"bare"` // bare 仓库跳过计数（不参与分组）
 }
 
 // Group 是一个分类节。Groups 数组按固定节序排列，空组也保留（计数 0）。
@@ -15,7 +16,7 @@ type Group struct {
 	Repos []Snapshot `json:"repos"`
 }
 
-// NonGitSummary 统计非 git 子目录（bare 仓库的跳过口径由后续票补齐）。
+// NonGitSummary 统计非 git 子目录（bare 仓库不算在内，单独计数见 Report.Bare）。
 type NonGitSummary struct {
 	Count int      `json:"count"`
 	Dirs  []string `json:"dirs"`
@@ -24,8 +25,8 @@ type NonGitSummary struct {
 // groupOrder 是定案的输出节序：✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程。
 var groupOrder = []Category{CategorySynced, CategoryUnpushed, CategoryDirty, CategoryNoRemote}
 
-// BuildReport 对快照做互斥归档并按固定节序组装报告。
-func BuildReport(root string, snapshots []Snapshot, nonGit []string) Report {
+// BuildReport 对快照做互斥归档并按固定节序组装报告；bare 是跳过计数的 bare 仓库数。
+func BuildReport(root string, snapshots []Snapshot, nonGit []string, bare int) Report {
 	byCategory := make(map[Category][]Snapshot)
 	for _, s := range snapshots {
 		c := Classify(s)
@@ -53,5 +54,6 @@ func BuildReport(root string, snapshots []Snapshot, nonGit []string) Report {
 		Root:   root,
 		Groups: groups,
 		NonGit: NonGitSummary{Count: len(nonGit), Dirs: nonGit},
+		Bare:   bare,
 	}
 }

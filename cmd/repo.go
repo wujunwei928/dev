@@ -34,11 +34,11 @@ func NewCmdRepo() *cobra.Command {
 				return err
 			}
 
-			snapshots, nonGit, err := repo.Scan(root)
+			snapshots, nonGit, bare, err := repo.Scan(root)
 			if err != nil {
 				return err
 			}
-			report := repo.BuildReport(root, snapshots, nonGit)
+			report := repo.BuildReport(root, snapshots, nonGit, bare)
 
 			if jsonOut {
 				encoder := json.NewEncoder(cmd.OutOrStdout())
