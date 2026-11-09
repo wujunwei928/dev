@@ -31,6 +31,8 @@ type Snapshot struct {
 	// 分类判定一律用上面的全分支口径字段，不读这两个。
 	HasUpstream bool `json:"hasUpstream"` // 当前分支是否有 upstream
 	Ahead       int  `json:"ahead"`       // 当前分支领先 upstream 的提交数
+
+	FetchFailed bool `json:"fetchFailed"` // --fetch 模式下 fetch 失败（⚠ 远程未验证）；不影响归类，默认模式恒为 false
 }
 
 // Category 是互斥四类归档，严重度从高到低排列（无远程 > 未推送 > 未提交变更 > 已同步）。
