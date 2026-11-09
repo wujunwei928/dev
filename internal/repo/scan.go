@@ -14,58 +14,169 @@ import (
 // scanWorkers 是仓库级采集的并发度。
 const scanWorkers = 8
 
-// Scan 扫描 root 的直接子目录：git 仓库并发采集快照，bare 仓库跳过并计数，
-// 其余目录计入 nonGit。只统计，不做任何修改。仓库按名字排序保证输出确定。
-func Scan(root string) (snapshots []Snapshot, nonGit []string, bare int, err error) {
+// DefaultDepth 是默认扫描深度：顶层仓库 + 容器下钻一层，共两层。
+const DefaultDepth = 2
+
+// foundRepo 是发现阶段记录的一个仓库：磁盘路径与相对 root 的显示路径。
+type foundRepo struct {
+	dir string
+	rel string // 相对 root 的正斜杠路径；容器子仓库形如 "xcx/app-a"
+}
+
+// Container 是容器目录（GLOSSARY.md）：本身非 git、子树内含仓库的顶层目录。
+type Container struct {
+	Name  string     // 容器目录名（顶层目录名）
+	Repos []Snapshot // 子树内全部子仓库快照，Name 带 "容器/" 前缀
+}
+
+// ScanResult 是 Scan 的产出、BuildReport 的全部输入：
+// 顶层仓库、容器（子仓库快照原样保留，归类与"已同步不逐条列出"的抑制由报告层决定）、
+// 非 git 顶层目录、bare 仓库跳过计数。
+type ScanResult struct {
+	Repos      []Snapshot  // 顶层仓库（Name 为一级目录名）
+	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内）
+	Containers []Container // 容器目录
+	Bare       int         // bare 仓库跳过计数（不参与分组，也不算非 git 目录）
+}
+
+// containerPlan 是发现阶段的一个容器规划：顶层目录名 + 子树内发现的仓库。
+type containerPlan struct {
+	name  string
+	repos []foundRepo
+}
+
+// discoverAll 发现 root 下至多 depth 层的仓库与容器规划，Scan 与 FetchRoot
+// 共用同一发现逻辑（保证 fetch 与统计看到同一批仓库）。只做文件系统判断，不调 git。
+// bare 仓库（顶层直接子级）跳过并单独计数，不下钻也不算非 git 目录。
+func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit []string, bare int, err error) {
+	if depth < 1 {
+		depth = 1
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("读取目录 %s: %w", root, err)
+		return nil, nil, nil, 0, fmt.Errorf("读取目录 %s: %w", root, err)
 	}
-
-	type result struct {
-		snap Snapshot
-		err  error
-	}
-	results := make([]result, len(entries))
-	sem := make(chan struct{}, scanWorkers)
-	var wg sync.WaitGroup
-
-	for i, entry := range entries {
+	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
 		dir := filepath.Join(root, name)
-		if !isGitDir(dir) {
-			if isBareDir(dir) {
-				bare++
-				continue
-			}
+		if isGitDir(dir) {
+			top = append(top, foundRepo{dir: dir, rel: name})
+			continue
+		}
+		if isBareDir(dir) {
+			bare++
+			continue
+		}
+		var subs []foundRepo
+		if depth > 1 {
+			discover(dir, name, depth-1, &subs)
+		}
+		if len(subs) == 0 {
 			nonGit = append(nonGit, name)
 			continue
 		}
+		plans = append(plans, containerPlan{name: name, repos: subs})
+	}
+	return top, plans, nonGit, bare, nil
+}
+
+// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
+// 更深层级时本身非 git 但子树（深度内）含仓库的顶层目录视为容器，
+// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并计数；
+// 其余顶层目录计入 nonGit。不进入任何仓库内部。只统计，不做任何修改。
+// 输出按名字排序保证确定。
+func Scan(root string, depth int) (ScanResult, error) {
+	var res ScanResult
+	top, plans, nonGit, bare, err := discoverAll(root, depth)
+	if err != nil {
+		return res, err
+	}
+	res.NonGit = nonGit
+	res.Bare = bare
+
+	// 采集阶段：全部仓库并发快照（顶层 + 容器子仓库），顺序与发现顺序一致。
+	all := append([]foundRepo{}, top...)
+	for _, p := range plans {
+		all = append(all, p.repos...)
+	}
+	snapshots, err := collectAll(all)
+	if err != nil {
+		return res, err
+	}
+
+	res.Repos = append([]Snapshot{}, snapshots[:len(top)]...)
+	idx := len(top)
+	for _, p := range plans {
+		end := idx + len(p.repos)
+		res.Containers = append(res.Containers, Container{
+			Name:  p.name,
+			Repos: append([]Snapshot{}, snapshots[idx:end]...),
+		})
+		idx = end
+	}
+
+	sort.Slice(res.Repos, func(a, b int) bool { return res.Repos[a].Name < res.Repos[b].Name })
+	sort.Slice(res.Containers, func(a, b int) bool { return res.Containers[a].Name < res.Containers[b].Name })
+	for i := range res.Containers {
+		subs := res.Containers[i].Repos
+		sort.Slice(subs, func(a, b int) bool { return subs[a].Name < subs[b].Name })
+	}
+	sort.Strings(res.NonGit)
+	return res, nil
+}
+
+// discover 递归发现 dir 子树内的 git 仓库：budget 为 dir 下还能下钻的层数，
+// rel 为 dir 相对 root 的正斜杠路径。仓库是统计单元，不进入其内部；
+// 无法读取的目录按其中无仓库处理。
+func discover(dir, rel string, budget int, out *[]foundRepo) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		child := filepath.Join(dir, name)
+		childRel := rel + "/" + name
+		if isGitDir(child) {
+			*out = append(*out, foundRepo{dir: child, rel: childRel})
+			continue
+		}
+		if budget > 1 {
+			discover(child, childRel, budget-1, out)
+		}
+	}
+}
+
+// collectAll 并发采集快照（worker 池限流），结果顺序与输入一致；任一仓库失败即返回错误。
+func collectAll(repos []foundRepo) ([]Snapshot, error) {
+	snapshots := make([]Snapshot, len(repos))
+	errs := make([]error, len(repos))
+	sem := make(chan struct{}, scanWorkers)
+	var wg sync.WaitGroup
+
+	for i, fr := range repos {
 		wg.Add(1)
-		go func(i int, dir, name string) {
+		go func(i int, fr foundRepo) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			snap, err := collect(dir, name)
-			results[i] = result{snap, err}
-		}(i, dir, name)
+			snapshots[i], errs[i] = collect(fr.dir, fr.rel)
+		}(i, fr)
 	}
 	wg.Wait()
 
-	for _, r := range results {
-		if r.err != nil {
-			return nil, nil, 0, r.err
-		}
-		if r.snap.Name != "" {
-			snapshots = append(snapshots, r.snap)
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
 	}
-	sort.Slice(snapshots, func(a, b int) bool { return snapshots[a].Name < snapshots[b].Name })
-	sort.Strings(nonGit)
-	return snapshots, nonGit, bare, nil
+	return snapshots, nil
 }
 
 // isGitDir 判断目录是否为 git 仓库：.git 存在即可（目录或 linked worktree 的文件）。

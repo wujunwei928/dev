@@ -195,6 +195,42 @@ func DefaultTree(t *testing.T) string {
 	return tr.Root
 }
 
+// ContainerTree 造两层结构场景：容器 xcx/ 下四个子仓库（已同步/无远程/未推送/脏），
+// 顶层另有一个已同步仓库与一个非 git 目录。返回被扫描根目录。
+func ContainerTree(t *testing.T) string {
+	t.Helper()
+	tr := NewTree(t)
+	tr.Container("xcx")
+	tr.CleanSynced("xcx/app-clean")
+	tr.NoRemote("xcx/app-local")
+	tr.Unpushed("xcx/app-ahead")
+	tr.Dirty("xcx/app-dirty")
+	tr.CleanSynced("top-synced")
+	tr.NonGitDir("notes")
+	return tr.Root
+}
+
+// NestedTree 造三层结构场景：outer/mid/deep 是无远程仓库（默认两层深度发现不了），
+// 顶层另有一个非 git 目录。返回被扫描根目录。
+func NestedTree(t *testing.T) string {
+	t.Helper()
+	tr := NewTree(t)
+	tr.NoRemote("outer/mid/deep")
+	tr.NonGitDir("notes")
+	return tr.Root
+}
+
+// Container 造容器目录（GLOSSARY.md）：本身非 git、直接子目录中将放置仓库的顶层目录。
+// 子仓库用现有构造器带正斜杠子路径放入，如 tr.CleanSynced("xcx/app-a")。
+func (tr *Tree) Container(name string) string {
+	tr.TB.Helper()
+	dir := filepath.Join(tr.Root, filepath.FromSlash(name))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		tr.TB.Fatalf("创建容器目录失败: %v", err)
+	}
+	return dir
+}
+
 // emptyRepo 在 Root 下建一个零提交仓库（unborn main），不配置远程。
 func (tr *Tree) emptyRepo(name string) string {
 	tr.TB.Helper()

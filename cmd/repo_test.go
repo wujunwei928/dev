@@ -372,6 +372,164 @@ func TestRepoCmdJSONBareSkipped(t *testing.T) {
 	}
 }
 
+// containersOf 取"📦 容器汇总"数组。
+func containersOf(t *testing.T, out map[string]any) []map[string]any {
+	t.Helper()
+	raw, ok := out["containers"].([]any)
+	if !ok {
+		t.Fatalf("输出缺少 containers 数组: %#v", out["containers"])
+	}
+	conts := make([]map[string]any, 0, len(raw))
+	for _, c := range raw {
+		m, ok := c.(map[string]any)
+		if !ok {
+			t.Fatalf("容器汇总不是对象: %#v", c)
+		}
+		conts = append(conts, m)
+	}
+	return conts
+}
+
+// 接缝 A（容器下钻）：两层结构产出"📦 容器汇总"节（容器/子仓库数/无远程/未推提交/脏文件）；
+// 容器内红牌子仓库以 容器/仓库 前缀进对应分类节；已同步子仓库只在容器汇总计数不逐条列出。
+func TestRepoCmdContainerDrilldown(t *testing.T) {
+	root := fixture.ContainerTree(t)
+	out := runRepoJSON(t, root)
+
+	// 📦容器汇总：唯一容器 xcx，子仓库 4、无远程 1、未推提交 1、脏文件 3
+	conts := containersOf(t, out)
+	if len(conts) != 1 {
+		t.Fatalf("容器数 = %d, want 1: %v", len(conts), conts)
+	}
+	c := conts[0]
+	if c["name"] != "xcx" {
+		t.Fatalf("容器 name = %v, want xcx", c["name"])
+	}
+	wantInt(t, "container repos", c["repos"], 4)
+	wantInt(t, "container noRemote", c["noRemote"], 1)
+	wantInt(t, "container unpushedCommits", c["unpushedCommits"], 1)
+	wantInt(t, "container dirtyFiles", c["dirtyFiles"], 3)
+
+	// ✅已同步：仅顶层 top-synced；容器内已同步子仓库不逐条出现
+	g := group(t, out, "synced")
+	wantInt(t, "synced count", g["count"], 1)
+	repos := reposOf(t, g)
+	if len(repos) != 1 || repos[0]["name"] != "top-synced" {
+		t.Fatalf("synced 条目 = %v, want 仅 top-synced", repos)
+	}
+
+	// 🚨无远程：子仓库带容器前缀
+	g = group(t, out, "no-remote")
+	wantInt(t, "no-remote count", g["count"], 1)
+	if s := reposOf(t, g)[0]; s["name"] != "xcx/app-local" {
+		t.Fatalf("no-remote 条目 name = %v, want xcx/app-local", s["name"])
+	}
+
+	// ⚠️未推送：子仓库领先 1
+	g = group(t, out, "unpushed")
+	wantInt(t, "unpushed count", g["count"], 1)
+	s := reposOf(t, g)[0]
+	if s["name"] != "xcx/app-ahead" {
+		t.Fatalf("unpushed 条目 name = %v, want xcx/app-ahead", s["name"])
+	}
+	wantInt(t, "unpushed ahead", s["ahead"], 1)
+
+	// 📝未提交变更：子仓库 staged/modified/untracked 各 1
+	g = group(t, out, "dirty")
+	wantInt(t, "dirty count", g["count"], 1)
+	s = reposOf(t, g)[0]
+	if s["name"] != "xcx/app-dirty" {
+		t.Fatalf("dirty 条目 name = %v, want xcx/app-dirty", s["name"])
+	}
+	wantInt(t, "dirty staged", s["staged"], 1)
+	wantInt(t, "dirty modified", s["modified"], 1)
+	wantInt(t, "dirty untracked", s["untracked"], 1)
+
+	// 📌非git目录：容器 xcx 归容器汇总，不再按非 git 目录计
+	nonGit, ok := out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	wantInt(t, "nonGit count", nonGit["count"], 1)
+	if want := []any{"notes"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+}
+
+// 接缝 A（--depth 1）：等同仅扫一级——容器不下钻，按普通非 git 目录计入。
+func TestRepoCmdDepthOne(t *testing.T) {
+	root := fixture.ContainerTree(t)
+	out := runRepoJSON(t, root, "--depth", "1")
+
+	if conts := containersOf(t, out); len(conts) != 0 {
+		t.Fatalf("--depth 1 不应发现容器, 实际 %v", conts)
+	}
+	for _, key := range []string{"synced", "unpushed", "dirty", "no-remote"} {
+		want := 0
+		if key == "synced" {
+			want = 1 // 仅顶层 top-synced，容器子仓库一律不可见
+		}
+		wantInt(t, key+" count", group(t, out, key)["count"], want)
+	}
+	if repos := reposOf(t, group(t, out, "synced")); len(repos) != 1 || repos[0]["name"] != "top-synced" {
+		t.Fatalf("synced 条目 = %v, want 仅 top-synced", repos)
+	}
+	// 未下钻的容器与普通目录一并计入非 git 目录
+	nonGit, ok := out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	wantInt(t, "nonGit count", nonGit["count"], 2)
+	if want := []any{"notes", "xcx"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+}
+
+// 接缝 A（--depth 3）：递归更深层，嵌套仓库各自成条目，容器汇总记在顶层容器；
+// 默认深度（2）发现不了三层结构，外层目录按非 git 计。
+func TestRepoCmdDepthThree(t *testing.T) {
+	root := fixture.NestedTree(t)
+
+	// 默认深度：deep 不可见，outer 无仓库可下钻，按非 git 目录计
+	out := runRepoJSON(t, root)
+	if conts := containersOf(t, out); len(conts) != 0 {
+		t.Fatalf("默认深度不应发现容器, 实际 %v", conts)
+	}
+	wantInt(t, "no-remote count", group(t, out, "no-remote")["count"], 0)
+	nonGit, ok := out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	if want := []any{"notes", "outer"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("默认深度 nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+
+	// --depth 3：deep 以 outer/mid/deep 进无远程节；outer 成容器，不再计入非 git 目录
+	out = runRepoJSON(t, root, "--depth", "3")
+	g := group(t, out, "no-remote")
+	wantInt(t, "no-remote count", g["count"], 1)
+	if s := reposOf(t, g)[0]; s["name"] != "outer/mid/deep" {
+		t.Fatalf("no-remote 条目 name = %v, want outer/mid/deep", s["name"])
+	}
+	conts := containersOf(t, out)
+	if len(conts) != 1 {
+		t.Fatalf("容器数 = %d, want 1: %v", len(conts), conts)
+	}
+	c := conts[0]
+	if c["name"] != "outer" {
+		t.Fatalf("容器 name = %v, want outer（汇总记在顶层容器）", c["name"])
+	}
+	wantInt(t, "container repos", c["repos"], 1)
+	wantInt(t, "container noRemote", c["noRemote"], 1)
+	nonGit, ok = out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	if want := []any{"notes"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("--depth 3 nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+}
+
 // findRepo 在整份输出里按分组与名字找仓库快照，找不到即失败。
 func findRepo(t *testing.T, out map[string]any, groupKey, name string) map[string]any {
 	t.Helper()
@@ -429,6 +587,32 @@ func TestRepoCmdFetchRefreshesTracking(t *testing.T) {
 	if s["hasUpstream"] != false {
 		t.Fatalf("stale-cache hasUpstream = %v, want false（fetch --prune 修剪后 upstream gone）", s["hasUpstream"])
 	}
+}
+
+// 接缝 A（--fetch × 容器下钻）：容器子仓库同样被 fetch 刷新——远程 main 已删的
+// 子仓库经 --fetch --prune 后从未推送前缓存的"已同步（不逐条列出）"变为"未推送"，
+// 以 xcx/ 前缀出现在未推送节。若 fetch 漏掉容器子仓库，其缓存不刷新，本测试失败。
+func TestRepoCmdFetchInsideContainer(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("xcx")
+	tr.RemoteBranchDeleted("xcx/stale-sub")
+
+	out := runRepoJSON(t, tr.Root, "--fetch")
+
+	s := findRepo(t, out, "unpushed", "xcx/stale-sub")
+	if s["hasUpstream"] != false {
+		t.Fatalf("xcx/stale-sub hasUpstream = %v, want false（fetch --prune 修剪后 upstream gone）", s["hasUpstream"])
+	}
+	if s["fetchFailed"] != false {
+		t.Fatalf("xcx/stale-sub fetchFailed = %v, want false（本地裸 origin 可达）", s["fetchFailed"])
+	}
+
+	// 容器汇总照常聚合该子仓库
+	conts := containersOf(t, out)
+	if len(conts) != 1 || conts[0]["name"] != "xcx" {
+		t.Fatalf("容器汇总 = %v, want 仅 xcx", conts)
+	}
+	wantInt(t, "container repos", conts[0]["repos"], 1)
 }
 
 // 接缝 A（默认模式零网络）：远程 main 已删的仓库在不带 --fetch 时判定不变（已同步）。
