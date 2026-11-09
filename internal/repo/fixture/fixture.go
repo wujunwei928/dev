@@ -4,6 +4,7 @@
 package fixture
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,10 @@ import (
 type Tree struct {
 	TB   testing.TB
 	Root string // 被扫描的目标目录
+
+	// CommitDate 非空（RFC3339）时，后续构造器的 commit 使用该时间作为
+	// author/committer 时间（最后活动时间排序场景）。用完置回空串。
+	CommitDate string
 
 	tmp    string // 临时目录根，Root 与 remotes/ 的父目录
 	config string // 隔离的 git 全局配置文件
@@ -67,11 +72,36 @@ func (tr *Tree) NoRemote(name string) string {
 // Dirty 造"未提交变更"仓库：已推送，但工作区同时有 staged/modified/untracked 各一处。
 func (tr *Tree) Dirty(name string) string {
 	tr.TB.Helper()
+	return tr.DirtyN(name, 1)
+}
+
+// DirtyN 造"脏文件数可控"的"未提交变更"仓库：已推送，另有 staged/modified 各一处
+// 与 n 个 untracked 文件（脏文件数 = n+2，脏文件数排序场景）。
+func (tr *Tree) DirtyN(name string, untracked int) string {
+	tr.TB.Helper()
 	repo := tr.pushed(name)
 	tr.write(repo, "staged.txt", "已暂存\n")
 	tr.git(repo, "add", "staged.txt")
 	tr.write(repo, "README.md", "工作区修改\n") // 覆盖已跟踪文件，不暂存
-	tr.write(repo, "untracked.txt", "未跟踪\n")
+	for i := 0; i < untracked; i++ {
+		tr.write(repo, fmt.Sprintf("untracked-%d.txt", i), "未跟踪\n")
+	}
+	return repo
+}
+
+// SyncedSized 造"已同步"仓库：提交一个 fileBytes 字节的不可压缩 payload 文件
+// （大小排序场景，.git 对象不缩小），共 commits 个提交（其余为空提交），
+// 推送后工作区干净。
+func (tr *Tree) SyncedSized(name string, fileBytes, commits int) string {
+	tr.TB.Helper()
+	repo := tr.initRepo(name)
+	tr.writeBytes(repo, "payload.bin", payload(fileBytes))
+	tr.git(repo, "add", ".")
+	tr.git(repo, "commit", "-m", "payload")
+	for i := 1; i < commits; i++ {
+		tr.git(repo, "commit", "--allow-empty", "-m", fmt.Sprintf("extra %d", i))
+	}
+	tr.pushOrigin(name, repo)
 	return repo
 }
 
@@ -158,6 +188,15 @@ func (tr *Tree) UnreachableRemote(name string) string {
 	repo := tr.pushed(name)
 	tr.git(repo, "remote", "set-url", "origin",
 		filepath.ToSlash(filepath.Join(tr.tmp, "remotes", "nonexistent-"+name+".git")))
+	return repo
+}
+
+// UnreachableRemoteDirty 造"工作区脏 × 远程不可达"仓库：UnreachableRemote 基础上
+// 加一个 untracked 文件（fetch 失败且归档未提交变更的双重标记场景）。
+func (tr *Tree) UnreachableRemoteDirty(name string) string {
+	tr.TB.Helper()
+	repo := tr.UnreachableRemote(name)
+	tr.write(repo, "untracked.txt", "未跟踪\n")
 	return repo
 }
 
@@ -260,6 +299,13 @@ func (tr *Tree) initRepo(name string) string {
 func (tr *Tree) pushed(name string) string {
 	tr.TB.Helper()
 	repo := tr.initRepo(name)
+	tr.pushOrigin(name, repo)
+	return repo
+}
+
+// pushOrigin 为 repo 建立专属裸 origin 并推送 main（-u 建立 upstream）。
+func (tr *Tree) pushOrigin(name, repo string) {
+	tr.TB.Helper()
 	origin := filepath.Join(tr.tmp, "remotes", name+".git")
 	if err := os.MkdirAll(origin, 0o755); err != nil {
 		tr.TB.Fatalf("创建裸 origin 失败: %v", err)
@@ -268,6 +314,26 @@ func (tr *Tree) pushed(name string) string {
 	// 本地路径远程，离线可用；正斜杠避免 Windows 反斜杠歧义。
 	tr.git(repo, "remote", "add", "origin", filepath.ToSlash(origin))
 	tr.git(repo, "push", "-u", "origin", "main")
+}
+
+// payload 生成 n 字节确定性不可压缩内容（大小排序场景防 .git 压缩扰动）。
+func payload(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*131 + i/251)
+	}
+	return b
+}
+
+// UnpushedN 造"未推送且领先 n 个提交"仓库：pushed 后追加 n 个仅本地提交（工作区干净）。
+func (tr *Tree) UnpushedN(name string, n int) string {
+	tr.TB.Helper()
+	repo := tr.pushed(name)
+	for i := 0; i < n; i++ {
+		tr.write(repo, fmt.Sprintf("local-%d.txt", i), "本地提交\n")
+		tr.git(repo, "add", ".")
+		tr.git(repo, "commit", "-m", fmt.Sprintf("local %d", i))
+	}
 	return repo
 }
 
@@ -280,6 +346,12 @@ func (tr *Tree) git(dir string, args ...string) {
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+tr.config,
 	)
+	if tr.CommitDate != "" {
+		cmd.Env = append(cmd.Env,
+			"GIT_COMMITTER_DATE="+tr.CommitDate,
+			"GIT_AUTHOR_DATE="+tr.CommitDate,
+		)
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		tr.TB.Fatalf("git %s 失败: %v\n%s", strings.Join(full, " "), err, out)
@@ -289,7 +361,13 @@ func (tr *Tree) git(dir string, args ...string) {
 // write 在 dir 下写一个文件，失败即中止测试。
 func (tr *Tree) write(dir, name, content string) {
 	tr.TB.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+	tr.writeBytes(dir, name, []byte(content))
+}
+
+// writeBytes 在 dir 下写字节内容，失败即中止测试。
+func (tr *Tree) writeBytes(dir, name string, b []byte) {
+	tr.TB.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
 		tr.TB.Fatalf("写入文件 %s 失败: %v", name, err)
 	}
 }

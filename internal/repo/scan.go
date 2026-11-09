@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // scanWorkers 是仓库级采集的并发度。
@@ -25,8 +26,9 @@ type foundRepo struct {
 
 // Container 是容器目录（GLOSSARY.md）：本身非 git、子树内含仓库的顶层目录。
 type Container struct {
-	Name  string     // 容器目录名（顶层目录名）
-	Repos []Snapshot // 子树内全部子仓库快照，Name 带 "容器/" 前缀
+	Name      string     // 容器目录名（顶层目录名）
+	Repos     []Snapshot // 子树内全部子仓库快照，Name 带 "容器/" 前缀
+	SizeBytes int64      // 容器整个目录（含全部子仓库）的字节数，MeasureSizes 填写
 }
 
 // ScanResult 是 Scan 的产出、BuildReport 的全部输入：
@@ -37,6 +39,9 @@ type ScanResult struct {
 	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内）
 	Containers []Container // 容器目录
 	Bare       int         // bare 仓库跳过计数（不参与分组，也不算非 git 目录）
+
+	bareDirs      []string // bare 仓库顶层目录名（仅大小计算用）
+	topLevelBytes int64    // 顶层条目（仓库+容器+bare+非git）大小合计，MeasureSizes 填写
 }
 
 // containerPlan 是发现阶段的一个容器规划：顶层目录名 + 子树内发现的仓库。
@@ -47,14 +52,14 @@ type containerPlan struct {
 
 // discoverAll 发现 root 下至多 depth 层的仓库与容器规划，Scan 与 FetchRoot
 // 共用同一发现逻辑（保证 fetch 与统计看到同一批仓库）。只做文件系统判断，不调 git。
-// bare 仓库（顶层直接子级）跳过并单独计数，不下钻也不算非 git 目录。
-func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit []string, bare int, err error) {
+// bare 仓库（顶层直接子级）跳过并单独计数（返回目录名），不下钻也不算非 git 目录。
+func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit, bareDirs []string, err error) {
 	if depth < 1 {
 		depth = 1
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, nil, nil, 0, fmt.Errorf("读取目录 %s: %w", root, err)
+		return nil, nil, nil, nil, fmt.Errorf("读取目录 %s: %w", root, err)
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -67,7 +72,7 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 			continue
 		}
 		if isBareDir(dir) {
-			bare++
+			bareDirs = append(bareDirs, name)
 			continue
 		}
 		var subs []foundRepo
@@ -80,7 +85,7 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 		}
 		plans = append(plans, containerPlan{name: name, repos: subs})
 	}
-	return top, plans, nonGit, bare, nil
+	return top, plans, nonGit, bareDirs, nil
 }
 
 // Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
@@ -90,12 +95,13 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 // 输出按名字排序保证确定。
 func Scan(root string, depth int) (ScanResult, error) {
 	var res ScanResult
-	top, plans, nonGit, bare, err := discoverAll(root, depth)
+	top, plans, nonGit, bareDirs, err := discoverAll(root, depth)
 	if err != nil {
 		return res, err
 	}
 	res.NonGit = nonGit
-	res.Bare = bare
+	res.Bare = len(bareDirs)
+	res.bareDirs = bareDirs
 
 	// 采集阶段：全部仓库并发快照（顶层 + 容器子仓库），顺序与发现顺序一致。
 	all := append([]foundRepo{}, top...)
@@ -212,6 +218,7 @@ func collect(dir, name string) (Snapshot, error) {
 	snap.fillHeadState(dir)
 	snap.fillBranches(dir)
 	snap.fillStash(dir)
+	snap.fillCommitStats(dir)
 
 	status, err := gitOut(dir, "status", "--porcelain")
 	if err != nil {
@@ -294,6 +301,24 @@ func (s *Snapshot) fillBranches(dir string) {
 		s.Branches = append(s.Branches, b)
 		if !s.Detached && b.Name == s.Branch {
 			s.HasUpstream, s.Ahead = b.HasUpstream, b.Ahead
+		}
+	}
+}
+
+// fillCommitStats 采集 HEAD 可达提交总数与最后活动时间（HEAD 的 committer 时间）。
+// 零提交仓库两者保持零值。
+func (s *Snapshot) fillCommitStats(dir string) {
+	if s.ZeroCommits {
+		return
+	}
+	if out, err := gitOut(dir, "rev-list", "--count", "HEAD"); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(out)); err == nil {
+			s.CommitCount = n
+		}
+	}
+	if out, err := gitOut(dir, "show", "-s", "--format=%cI", "HEAD"); err == nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(out)); err == nil {
+			s.LastActivity = t.Format(time.RFC3339)
 		}
 	}
 }

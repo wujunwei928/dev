@@ -18,12 +18,18 @@ func NewCmdRepo() *cobra.Command {
 	var jsonOut bool
 	var depth int
 	var fetch bool
+	var sortFlag string
 
 	cmd := &cobra.Command{
 		Use:   "repo [路径]",
 		Short: "统计目录下 git 仓库状态（磁盘清理前的安全分类）",
 		Long: `统计目标目录（默认当前目录）直接子级的 git 仓库状态，
-按 无远程 > 未推送 > 未提交变更 > 已同步 互斥归档并分组输出。
+按 无远程 > 未推送 > 未提交变更 > 已同步 互斥归档并分组输出，
+每行含 大小（含 .git，即删除后可释放）/ 提交数 / 最后活动。
+分组默认排序：已同步按大小、未推送按未推提交数、未提交变更按脏文件数、
+无远程按最后活动（降序）；--sort=size|time|commits 统一覆盖。
+顶部汇总给出仓库总数、总占用（顶层条目合计）与可释放空间（已同步组合计），
+底部给出确定性清理建议。
 容器目录（本身非 git、子目录含仓库）自动下钻一层：红牌子子仓库带 容器/ 前缀
 逐条列出，已同步子仓库仅在容器汇总计数（--depth 可加深递归）。
 默认本地判定（离线可用、零网络）；--fetch 先刷新远程缓存再判定，
@@ -39,6 +45,10 @@ fetch 失败仅打 ⚠ 远程未验证 标记，不改变归类。只统计不�
 			if err != nil {
 				return err
 			}
+			sortKey, err := repo.ParseSortKey(sortFlag)
+			if err != nil {
+				return err
+			}
 
 			// 联网判定：必须在 Scan 之前刷新远程跟踪引用，本地判定才能读到新数据。
 			// fetch 是本工具唯一的写操作；默认模式跳过本步骤，零网络调用。
@@ -51,9 +61,10 @@ fetch 失败仅打 ⚠ 远程未验证 标记，不改变归类。只统计不�
 			if err != nil {
 				return err
 			}
+			scan.MeasureSizes(root)
 			// ⚠ 远程未验证 标记要覆盖顶层仓库与容器子仓库（归类不变，仍按本地数据）。
 			scan.MarkFetchFailed(fetchFailed)
-			report := repo.BuildReport(root, scan)
+			report := repo.BuildReport(root, scan, sortKey)
 
 			if jsonOut {
 				encoder := json.NewEncoder(cmd.OutOrStdout())
@@ -69,5 +80,7 @@ fetch 失败仅打 ⚠ 远程未验证 标记，不改变归类。只统计不�
 	cmd.Flags().IntVar(&depth, "depth", repo.DefaultDepth,
 		"目录扫描深度（默认 2：容器目录下钻一层；1 为仅扫一级）")
 	cmd.Flags().BoolVar(&fetch, "fetch", false, "统计前对每个仓库 git fetch --all --prune 刷新远程缓存（联网判定）")
+	cmd.Flags().StringVar(&sortFlag, "sort", "",
+		"统一覆盖各组排序：size|time|commits（默认各组按 大小/未推提交/脏文件/最后活动 降序）")
 	return cmd
 }

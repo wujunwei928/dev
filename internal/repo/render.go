@@ -3,6 +3,7 @@ package repo
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pterm/pterm"
 )
@@ -23,40 +24,28 @@ var sections = map[string]section{
 // containerStyle 是"📦 容器汇总"节样式（非分类组，节序固定在 🚨无远程 之后）。
 var containerStyle = pterm.NewStyle(pterm.Bold, pterm.FgMagenta)
 
+// adviceStyle 是"💡 建议"节样式（报告最后一节）。
+var adviceStyle = pterm.NewStyle(pterm.Bold, pterm.FgCyan)
+
 // RenderReport 以 pterm 分组表格渲染报告
-// （✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程 → 📦容器汇总 → 📌非git目录，
-// bare 仓库仅按跳过计数追加一行）。
+// （✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程 → 📦容器汇总 → 📌非git目录 → 💡建议，
+// bare 仓库仅按跳过计数追加一行）。顶部汇总行给出仓库总数、总占用（顶层条目合计）与
+// 可释放空间（已同步组合计，GLOSSARY.md）。
 func RenderReport(r Report) {
-	listed := 0
-	for _, g := range r.Groups {
-		listed += g.Count
-	}
-	// 扫描到的仓库总数 = 分类节条目 + 容器子仓库 - 已在分类节出现的红牌子子仓库。
-	// 子仓库的 Name 恒含 "/"（容器/仓库 前缀），顶层目录名不含，据此去重。
-	subRepos := 0
-	for _, c := range r.Containers {
-		subRepos += c.Repos
-	}
-	redSubs := 0
-	for _, g := range r.Groups {
-		for _, s := range g.Repos {
-			if strings.Contains(s.Name, "/") {
-				redSubs++
-			}
-		}
-	}
-	pterm.Info.Printfln("扫描 %s：仓库 %d 个（容器 %d 个、子仓库 %d 个），非 git 目录 %d 个",
-		r.Root, listed+subRepos-redSubs, len(r.Containers), subRepos, r.NonGit.Count)
+	s := r.Summary
+	pterm.Info.Printfln("扫描 %s：仓库 %d 个（一级 %d、容器 %d 个内 %d），非 git 目录 %d 个；总占用 %s，可释放 %s（已同步组）",
+		r.Root, s.Repos, s.Repos-s.SubRepos, s.Containers, s.SubRepos, s.NonGitDirs,
+		HumanBytes(s.TotalBytes), HumanBytes(s.FreeableBytes))
 
 	for _, g := range r.Groups {
-		s := sections[g.Key]
+		sec := sections[g.Key]
 		pterm.Println()
-		pterm.Println(s.style.Sprint(s.emoji + g.Label + "（" + strconv.Itoa(g.Count) + "）"))
+		pterm.Println(sec.style.Sprint(sec.emoji + g.Label + "（" + strconv.Itoa(g.Count) + "）"))
 		if g.Count == 0 {
 			continue
 		}
 
-		data := pterm.TableData{{"仓库", "分支", "领先", "暂存", "修改", "未跟踪", "stash"}}
+		data := pterm.TableData{{"仓库", "分支", "领先", "暂存", "修改", "未跟踪", "stash", "提交", "大小", "活动"}}
 		for _, snap := range g.Repos {
 			data = append(data, []string{
 				repoLabel(snap),
@@ -66,6 +55,9 @@ func RenderReport(r Report) {
 				strconv.Itoa(snap.Modified),
 				strconv.Itoa(snap.Untracked),
 				strconv.Itoa(snap.Stash),
+				strconv.Itoa(snap.CommitCount),
+				HumanBytes(snap.SizeBytes),
+				FormatActivity(snap.LastActivity, time.Now()),
 			})
 		}
 		if err := pterm.DefaultTable.WithHasHeader().WithData(data).Render(); err != nil {
@@ -76,7 +68,7 @@ func RenderReport(r Report) {
 	pterm.Println()
 	pterm.Println(containerStyle.Sprint("📦容器汇总（" + strconv.Itoa(len(r.Containers)) + "）"))
 	if len(r.Containers) > 0 {
-		data := pterm.TableData{{"容器", "子仓库", "无远程", "未推提交", "脏文件"}}
+		data := pterm.TableData{{"容器", "子仓库", "无远程", "未推提交", "脏文件", "远程未验证", "大小"}}
 		for _, c := range r.Containers {
 			data = append(data, []string{
 				c.Name,
@@ -84,6 +76,8 @@ func RenderReport(r Report) {
 				strconv.Itoa(c.NoRemote),
 				strconv.Itoa(c.UnpushedCommits),
 				strconv.Itoa(c.DirtyFiles),
+				strconv.Itoa(c.FetchUnverified),
+				HumanBytes(c.SizeBytes),
 			})
 		}
 		if err := pterm.DefaultTable.WithHasHeader().WithData(data).Render(); err != nil {
@@ -101,6 +95,24 @@ func RenderReport(r Report) {
 	if r.Bare > 0 {
 		pterm.Println(pterm.NewStyle(pterm.FgGray).Sprint("bare 仓库（" + strconv.Itoa(r.Bare) + "）已跳过"))
 	}
+
+	pterm.Println()
+	pterm.Println(adviceStyle.Sprint("💡建议（" + strconv.Itoa(len(r.Advice)) + "）"))
+	for _, a := range r.Advice {
+		pterm.Println("- " + a)
+	}
+}
+
+// FormatActivity 渲染"活动"列：当年 MM-DD、跨年 YYYY-MM（定案时间格式）、无提交 "-"。
+func FormatActivity(rfc3339 string, now time.Time) string {
+	t := (Snapshot{LastActivity: rfc3339}).activityTime()
+	if t.IsZero() {
+		return "-"
+	}
+	if t.Year() == now.Year() {
+		return t.Format("01-02")
+	}
+	return t.Format("2006-01")
 }
 
 // repoLabel 渲染仓库列：--fetch 模式下 fetch 失败的仓库追加 ⚠ 远程未验证 行内标记，
