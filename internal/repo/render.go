@@ -30,10 +30,15 @@ var containerStyle = pterm.NewStyle(pterm.Bold, pterm.FgMagenta)
 // adviceStyle 是"💡 建议"节样式（报告最后一节）。
 var adviceStyle = pterm.NewStyle(pterm.Bold, pterm.FgCyan)
 
+// brokenStyle 是"⚠ 破损仓库"行样式：与 bare 跳过行同为单行附加信息，
+// 黄色提示需人工处理（罕见，名字逐个列出）。
+var brokenStyle = pterm.NewStyle(pterm.Bold, pterm.FgYellow)
+
 // RenderReport 以 pterm 分组表格渲染报告
 // （✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程 → 📦容器汇总 → 📌非git目录 → 💡建议，
-// bare 仓库仅按跳过计数追加一行）。顶部汇总行给出仓库总数、总占用（顶层条目合计）与
-// 可释放空间（已同步仓库合计，GLOSSARY.md 不限层级：含容器内不逐条列出的已同步子仓库）。
+// bare 仓库与破损仓库仅按跳过/单独计数追加一行，不进分组表格）。顶部汇总行给出仓库总数、
+// 总占用（顶层条目合计）与可释放空间（已同步仓库合计，GLOSSARY.md 不限层级：
+// 含容器内不逐条列出的已同步子仓库）。
 func RenderReport(r Report) {
 	s := r.Summary
 	pterm.Info.Printfln("扫描 %s：仓库 %d 个（一级 %d、容器 %d 个内 %d），非 git 目录 %d 个；总占用 %s，可释放 %s（已同步仓库合计）",
@@ -95,6 +100,14 @@ func RenderReport(r Report) {
 		pterm.Println(nonGit)
 	} else {
 		pterm.Println(nonGit + "：" + strings.Join(r.NonGit.Dirs, "、"))
+	}
+	if r.Broken.Count > 0 { // 与 bare 行同款：仅存在时输出；破损罕见且需人工处理，名字逐个列出
+		names := make([]string, 0, len(r.Broken.Repos))
+		for _, b := range r.Broken.Repos {
+			names = append(names, b.Name)
+		}
+		pterm.Println(brokenStyle.Sprint("⚠破损仓库（无法读取 git 状态）：" +
+			strconv.Itoa(r.Broken.Count) + " 个：" + strings.Join(names, "、")))
 	}
 	if r.Bare > 0 {
 		pterm.Println(pterm.NewStyle(pterm.FgGray).Sprint("bare 仓库（" + strconv.Itoa(r.Bare) + "）已跳过"))

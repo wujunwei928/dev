@@ -10,6 +10,7 @@ type Report struct {
 	Groups     []Group         `json:"groups"`
 	Containers []ContainerStat `json:"containers"`
 	NonGit     NonGitSummary   `json:"nonGit"`
+	Broken     BrokenSummary   `json:"broken"` // 破损仓库汇总（不参与分组，也不计 nonGit/bare）
 	Bare       int             `json:"bare"`   // bare 仓库跳过计数（不参与分组）
 	Advice     []string        `json:"advice"` // 💡 确定性建议（纯规则生成）
 }
@@ -51,6 +52,21 @@ type NonGitSummary struct {
 	Dirs  []string `json:"dirs"`
 }
 
+// BrokenRepo 是破损仓库汇总的一个条目：发现阶段认了仓库但 git 采集失败的目录
+// （如 .git 为空目录）。破损是数据不是工具失败，命令仍成功退出。
+type BrokenRepo struct {
+	Name  string `json:"name"`  // 显示名（容器子仓库带 "容器/" 前缀）
+	Path  string `json:"path"`  // 仓库绝对路径
+	Error string `json:"error"` // 采集错误信息（如 git remote 失败原因）
+}
+
+// BrokenSummary 统计破损仓库（GLOSSARY.md）：不进四类分组、不计 nonGit/bare，
+// 单独计数并列出名字（罕见且需人工处理）；其顶层目录大小仍计入总占用，不计入可释放。
+type BrokenSummary struct {
+	Count int          `json:"count"`
+	Repos []BrokenRepo `json:"repos"`
+}
+
 // groupOrder 是定案的输出节序：✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程。
 var groupOrder = []Category{CategorySynced, CategoryUnpushed, CategoryDirty, CategoryNoRemote}
 
@@ -59,12 +75,18 @@ var groupOrder = []Category{CategorySynced, CategoryUnpushed, CategoryDirty, Cat
 // 容器内红牌子仓库以 "容器/仓库" 前缀进对应分类节；
 // 已同步子仓库只在容器汇总计数，不逐条列出（GLOSSARY.md 容器目录），
 // 其大小并入可释放空间（GLOSSARY：已同步类仓库合计，不限层级）。
+// 破损仓库（CollectErr 非空）不进四类分组也不进容器红牌口径，单独汇总进 Broken。
 // bare 是跳过计数的 bare 仓库数（见 ScanResult.Bare）。
 func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 	byCategory := make(map[Category][]Snapshot)
 	add := func(c Category, s Snapshot) { byCategory[c] = append(byCategory[c], s) }
 
+	var broken []BrokenRepo
 	for _, s := range res.Repos {
+		if s.CollectErr != "" {
+			broken = append(broken, BrokenRepo{Name: s.Name, Path: s.Path, Error: s.CollectErr})
+			continue // 破损 ≠ 无远程：不参与四类归类
+		}
 		add(Classify(s), s)
 	}
 
@@ -75,6 +97,10 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 	for _, cont := range res.Containers {
 		stat := ContainerStat{Name: cont.Name, Repos: len(cont.Repos), SizeBytes: cont.SizeBytes}
 		for _, s := range cont.Repos {
+			if s.CollectErr != "" {
+				broken = append(broken, BrokenRepo{Name: s.Name, Path: s.Path, Error: s.CollectErr})
+				continue // 破损子仓库不进容器红牌口径（无远程/未推提交/脏文件），大小照含在容器整体内
+			}
 			stat.UnpushedCommits += s.UnpushedCommits()
 			stat.DirtyFiles += s.DirtyFiles()
 			if !s.HasRemote {
@@ -118,6 +144,9 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 	if nonGit == nil {
 		nonGit = []string{}
 	}
+	if broken == nil {
+		broken = []BrokenRepo{} // 序列化为 [] 而非 null
+	}
 	return Report{
 		Root:       root,
 		Sort:       sortKey.String(),
@@ -125,6 +154,7 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 		Groups:     groups,
 		Containers: containers,
 		NonGit:     NonGitSummary{Count: len(nonGit), Dirs: nonGit},
+		Broken:     BrokenSummary{Count: len(broken), Repos: broken},
 		Bare:       res.Bare,
 		Advice:     buildAdvice(groups, containers, freeable),
 	}

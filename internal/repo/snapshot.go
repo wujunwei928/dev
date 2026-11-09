@@ -46,6 +46,11 @@ type Snapshot struct {
 	SizeBytes    int64        `json:"sizeBytes"`    // 整个仓库目录（含 .git）的字节数，即删除后真实释放空间
 
 	FetchFailed bool `json:"fetchFailed"` // --fetch 模式下 fetch 失败（⚠ 远程未验证）；不影响归类，默认模式恒为 false
+
+	// CollectErr 非空表示破损仓库（GLOSSARY.md）：发现阶段按 .git 条目认了仓库，
+	// 但 git 采集失败（如 .git 是空目录，git 不认）。错误捕获进快照而非上抛，
+	// 单个破损仓库不中止整场扫描；破损仓库不进四类分组，由报告层单独汇总。
+	CollectErr string `json:"collectErr,omitempty"`
 }
 
 // ActivityTime 是最后活动时间的内存表示：存 time.Time，JSON 序列化保持既有

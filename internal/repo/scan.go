@@ -96,6 +96,7 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 // 更深层级时本身非 git 但子树（深度内）含仓库或 bare 的顶层目录视为容器，
 // 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并计数
 // （顶层与嵌套同口径）；其余顶层目录计入 nonGit。不进入任何仓库内部。
+// 单个仓库采集失败捕获为破损仓库（CollectErr），不中止扫描；仅 root 不可读时返回错误。
 // 只统计，不做任何修改。输出按名字排序保证确定。
 func Scan(root string, depth int) (ScanResult, error) {
 	var res ScanResult
@@ -112,10 +113,7 @@ func Scan(root string, depth int) (ScanResult, error) {
 	for _, p := range plans {
 		all = append(all, p.repos...)
 	}
-	snapshots, err := collectAll(all)
-	if err != nil {
-		return res, err
-	}
+	snapshots := collectAll(all)
 
 	res.Repos = append([]Snapshot{}, snapshots[:len(top)]...)
 	idx := len(top)
@@ -168,22 +166,23 @@ func discover(dir, rel string, budget int, out *[]foundRepo, bare *[]string) {
 	}
 }
 
-// collectAll 并发采集快照（worker 池限流），结果顺序与输入一致；任一仓库失败即返回错误。
-func collectAll(repos []foundRepo) ([]Snapshot, error) {
+// collectAll 并发采集快照（worker 池限流），结果顺序与输入一致。
+// 单个仓库采集失败不中止整场扫描：错误捕获进该仓库快照的 CollectErr
+// （破损仓库，如 .git 为空目录 git 不认），其余仓库照常采集，由报告层单独汇总。
+func collectAll(repos []foundRepo) []Snapshot {
 	snapshots := make([]Snapshot, len(repos))
-	errs := make([]error, len(repos))
 	jobs := make([]func(), len(repos))
 	for i, fr := range repos {
-		jobs[i] = func() { snapshots[i], errs[i] = collect(fr.dir, fr.rel) }
-	}
-	parallel(scanWorkers, jobs)
-
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
+		jobs[i] = func() {
+			snap, err := collect(fr.dir, fr.rel)
+			if err != nil {
+				snap.CollectErr = err.Error()
+			}
+			snapshots[i] = snap
 		}
 	}
-	return snapshots, nil
+	parallel(scanWorkers, jobs)
+	return snapshots
 }
 
 // isGitDir 判断目录是否为 git 仓库：.git 存在即可（目录或 linked worktree 的文件）。

@@ -603,6 +603,141 @@ func TestRepoCmdBareAtDepth(t *testing.T) {
 	wantInt(t, "nonGit count", nonGit["count"], 0)
 }
 
+// brokenOf 取"破损仓库"汇总块。
+func brokenOf(t *testing.T, out map[string]any) map[string]any {
+	t.Helper()
+	b, ok := out["broken"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 broken 块: %#v", out["broken"])
+	}
+	return b
+}
+
+// brokenReposOf 取破损仓库明细数组。
+func brokenReposOf(t *testing.T, out map[string]any) []map[string]any {
+	t.Helper()
+	raw, ok := brokenOf(t, out)["repos"].([]any)
+	if !ok {
+		t.Fatalf("broken 缺少 repos 数组: %#v", brokenOf(t, out)["repos"])
+	}
+	repos := make([]map[string]any, 0, len(raw))
+	for _, r := range raw {
+		m, ok := r.(map[string]any)
+		if !ok {
+			t.Fatalf("破损仓库明细不是对象: %#v", r)
+		}
+		repos = append(repos, m)
+	}
+	return repos
+}
+
+// 接缝 A（破损仓库）：单个仓库采集失败不中止扫描——破损仓库单独计数并列出
+// 路径与错误，不进四类分组、不计 nonGit/bare；其余仓库照常归类；命令仍成功
+// （破损是数据不是工具失败）。
+func TestRepoCmdBrokenGitRepo(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.BrokenGit("broken")  // 空 .git 目录：发现认仓库，git 不认，采集必败
+	tr.CleanSynced("fine")  // 对照：健康仓库照常归类
+	tr.NoRemote("local")
+	tr.NonGitDir("notes")
+	out := runRepoJSON(t, tr.Root)
+
+	// 破损仓库：计数 1，明细含名字、路径与采集错误
+	broken := brokenOf(t, out)
+	wantInt(t, "broken count", broken["count"], 1)
+	entries := brokenReposOf(t, out)
+	if len(entries) != 1 {
+		t.Fatalf("broken repos 数量 = %d, want 1: %v", len(entries), entries)
+	}
+	e := entries[0]
+	if e["name"] != "broken" {
+		t.Fatalf("broken name = %v, want broken", e["name"])
+	}
+	if want := filepath.Join(tr.Root, "broken"); e["path"] != want {
+		t.Fatalf("broken path = %v, want %v", e["path"], want)
+	}
+	if msg, ok := e["error"].(string); !ok || !strings.Contains(msg, "git remote") {
+		t.Fatalf("broken error = %v, want 含采集错误（git remote 失败）", e["error"])
+	}
+
+	// 四类分组不受影响：fine 已同步、local 无远程，破损仓库不出现在任何分组
+	wantInt(t, "synced count", group(t, out, "synced")["count"], 1)
+	if s := findRepo(t, out, "synced", "fine"); s["name"] != "fine" {
+		t.Fatalf("fine 应照常归已同步: %v", s)
+	}
+	wantInt(t, "no-remote count", group(t, out, "no-remote")["count"], 1)
+	wantInt(t, "unpushed count", group(t, out, "unpushed")["count"], 0)
+	wantInt(t, "dirty count", group(t, out, "dirty")["count"], 0)
+	for _, key := range []string{"synced", "unpushed", "dirty", "no-remote"} {
+		for _, r := range reposOf(t, group(t, out, key)) {
+			if r["name"] == "broken" {
+				t.Fatalf("破损仓库不应进入分组 %q", key)
+			}
+		}
+	}
+
+	// 破损 ≠ 非git ≠ bare：nonGit 仅 notes，bare 为 0
+	nonGit := out["nonGit"].(map[string]any)
+	wantInt(t, "nonGit count", nonGit["count"], 1)
+	if want := []any{"notes"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+	wantInt(t, "bare", out["bare"], 0)
+
+	// 口径：仓库总数含破损（顶层条目，大小计入总占用）；可释放仅健康已同步仓库
+	sum := summaryOf(t, out)
+	wantInt(t, "summary repos", sum["repos"], 3)
+	wantInt64(t, "summary freeableBytes（破损不计入可释放）",
+		sum["freeableBytes"], int64(findRepo(t, out, "synced", "fine")["sizeBytes"].(float64)))
+}
+
+// 接缝 A（破损仓库 × 容器下钻）：容器内破损子仓库同样单独计数（名字带容器前缀），
+// 不进容器聚合的红牌口径（无远程/未推提交/脏文件）也不进四类分组；
+// 容器内健康子仓库照常归类，扫描不中止。
+func TestRepoCmdBrokenInsideContainer(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("xcx")
+	tr.BrokenGit("xcx/app-broken")   // 容器内破损：此前会中止整场扫描
+	tr.Unpushed("xcx/app-ahead")     // 红牌子仓库对照：照常进未推送节
+	tr.CleanSynced("xcx/app-clean")  // 已同步子仓库对照：照常被抑制仅计数
+	tr.CleanSynced("top-synced")
+	out := runRepoJSON(t, tr.Root)
+
+	// 破损子仓库以 容器/ 前缀进破损汇总
+	broken := brokenOf(t, out)
+	wantInt(t, "broken count", broken["count"], 1)
+	entries := brokenReposOf(t, out)
+	if len(entries) != 1 || entries[0]["name"] != "xcx/app-broken" {
+		t.Fatalf("broken 明细 = %v, want 仅 xcx/app-broken", entries)
+	}
+
+	// 容器聚合：repos 含破损子仓库，但红牌口径不含（破损 ≠ 无远程 ≠ 未推送 ≠ 脏）
+	conts := containersOf(t, out)
+	if len(conts) != 1 || conts[0]["name"] != "xcx" {
+		t.Fatalf("容器汇总 = %v, want 仅 xcx", conts)
+	}
+	c := conts[0]
+	wantInt(t, "container repos", c["repos"], 3)
+	wantInt(t, "container noRemote", c["noRemote"], 0)
+	wantInt(t, "container unpushedCommits", c["unpushedCommits"], 1) // 仅 app-ahead
+	wantInt(t, "container dirtyFiles", c["dirtyFiles"], 0)
+
+	// 四类分组：app-ahead 进未推送；app-clean 抑制；破损不出现在任何分组
+	g := group(t, out, "unpushed")
+	wantInt(t, "unpushed count", g["count"], 1)
+	if s := reposOf(t, g)[0]; s["name"] != "xcx/app-ahead" {
+		t.Fatalf("unpushed 条目 = %v, want xcx/app-ahead", s)
+	}
+	wantInt(t, "synced count", group(t, out, "synced")["count"], 1) // 仅 top-synced
+	wantInt(t, "no-remote count", group(t, out, "no-remote")["count"], 0)
+	wantInt(t, "dirty count", group(t, out, "dirty")["count"], 0)
+
+	// 破损子仓库不改变顶层口径：xcx 仍是容器，不算非 git
+	nonGit := out["nonGit"].(map[string]any)
+	wantInt(t, "nonGit count", nonGit["count"], 0)
+}
+
+
 // findRepo 在整份输出里按分组与名字找仓库快照，找不到即失败。
 func findRepo(t *testing.T, out map[string]any, groupKey, name string) map[string]any {
 	t.Helper()

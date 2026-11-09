@@ -241,6 +241,17 @@ func (tr *Tree) RemoteBranchDeleted(name string) string {
 	return repo
 }
 
+// BrokenGit 造"破损仓库"目录：内含仅一个空 .git/ 目录——发现阶段按 .git 条目
+// 认作仓库，但 git 无法识别（缺 HEAD/objects/refs），采集必失败。
+func (tr *Tree) BrokenGit(name string) string {
+	tr.TB.Helper()
+	dir := filepath.Join(tr.Root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		tr.TB.Fatalf("创建破损仓库目录失败: %v", err)
+	}
+	return dir
+}
+
 // NonGitDir 造一个非 git 子目录（内含普通文件）。
 func (tr *Tree) NonGitDir(name string) string {
 	tr.TB.Helper()
