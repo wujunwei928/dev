@@ -38,9 +38,9 @@ type ScanResult struct {
 	Containers []Container // 容器目录
 }
 
-// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻），
-// 默认 DefaultDepth = 2 时本身非 git 但直接子目录含仓库的顶层目录视为容器，
-// 下钻一层采集其子仓库；其余顶层目录计入 nonGit。
+// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
+// 更深层级时本身非 git 但子树（深度内）含仓库的顶层目录视为容器，
+// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；其余顶层目录计入 nonGit。
 // 不进入任何仓库内部。只统计，不做任何修改。输出按名字排序保证确定。
 func Scan(root string, depth int) (ScanResult, error) {
 	var res ScanResult
@@ -71,7 +71,7 @@ func Scan(root string, depth int) (ScanResult, error) {
 		}
 		var subs []foundRepo
 		if depth > 1 {
-			subs = discover(dir, name)
+			discover(dir, name, depth-1, &subs)
 		}
 		if len(subs) == 0 {
 			res.NonGit = append(res.NonGit, name)
@@ -111,26 +111,29 @@ func Scan(root string, depth int) (ScanResult, error) {
 	return res, nil
 }
 
-// discover 发现 dir 直接子目录中的 git 仓库（容器下钻一层），
-// rel 为 dir 相对 root 的显示路径前缀。仓库是统计单元，不进入其内部；
+// discover 递归发现 dir 子树内的 git 仓库：budget 为 dir 下还能下钻的层数，
+// rel 为 dir 相对 root 的正斜杠路径。仓库是统计单元，不进入其内部；
 // 无法读取的目录按其中无仓库处理。
-func discover(dir, rel string) []foundRepo {
+func discover(dir, rel string, budget int, out *[]foundRepo) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return
 	}
-	var subs []foundRepo
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
 		child := filepath.Join(dir, name)
+		childRel := rel + "/" + name
 		if isGitDir(child) {
-			subs = append(subs, foundRepo{dir: child, rel: rel + "/" + name})
+			*out = append(*out, foundRepo{dir: child, rel: childRel})
+			continue
+		}
+		if budget > 1 {
+			discover(child, childRel, budget-1, out)
 		}
 	}
-	return subs
 }
 
 // collectAll 并发采集快照（worker 池限流），结果顺序与输入一致；任一仓库失败即返回错误。

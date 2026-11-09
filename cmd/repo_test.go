@@ -322,3 +322,48 @@ func TestRepoCmdDepthOne(t *testing.T) {
 		t.Fatalf("nonGit dirs = %v, want %v", nonGit["dirs"], want)
 	}
 }
+
+// 接缝 A（--depth 3）：递归更深层，嵌套仓库各自成条目，容器汇总记在顶层容器；
+// 默认深度（2）发现不了三层结构，外层目录按非 git 计。
+func TestRepoCmdDepthThree(t *testing.T) {
+	root := fixture.NestedTree(t)
+
+	// 默认深度：deep 不可见，outer 无仓库可下钻，按非 git 目录计
+	out := runRepoJSON(t, root)
+	if conts := containersOf(t, out); len(conts) != 0 {
+		t.Fatalf("默认深度不应发现容器, 实际 %v", conts)
+	}
+	wantInt(t, "no-remote count", group(t, out, "no-remote")["count"], 0)
+	nonGit, ok := out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	if want := []any{"notes", "outer"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("默认深度 nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+
+	// --depth 3：deep 以 outer/mid/deep 进无远程节；outer 成容器，不再计入非 git 目录
+	out = runRepoJSON(t, root, "--depth", "3")
+	g := group(t, out, "no-remote")
+	wantInt(t, "no-remote count", g["count"], 1)
+	if s := reposOf(t, g)[0]; s["name"] != "outer/mid/deep" {
+		t.Fatalf("no-remote 条目 name = %v, want outer/mid/deep", s["name"])
+	}
+	conts := containersOf(t, out)
+	if len(conts) != 1 {
+		t.Fatalf("容器数 = %d, want 1: %v", len(conts), conts)
+	}
+	c := conts[0]
+	if c["name"] != "outer" {
+		t.Fatalf("容器 name = %v, want outer（汇总记在顶层容器）", c["name"])
+	}
+	wantInt(t, "container repos", c["repos"], 1)
+	wantInt(t, "container noRemote", c["noRemote"], 1)
+	nonGit, ok = out["nonGit"].(map[string]any)
+	if !ok {
+		t.Fatalf("输出缺少 nonGit: %#v", out["nonGit"])
+	}
+	if want := []any{"notes"}; !reflect.DeepEqual(nonGit["dirs"], want) {
+		t.Fatalf("--depth 3 nonGit dirs = %v, want %v", nonGit["dirs"], want)
+	}
+}
