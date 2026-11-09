@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -173,19 +172,11 @@ func discover(dir, rel string, budget int, out *[]foundRepo, bare *[]string) {
 func collectAll(repos []foundRepo) ([]Snapshot, error) {
 	snapshots := make([]Snapshot, len(repos))
 	errs := make([]error, len(repos))
-	sem := make(chan struct{}, scanWorkers)
-	var wg sync.WaitGroup
-
+	jobs := make([]func(), len(repos))
 	for i, fr := range repos {
-		wg.Add(1)
-		go func(i int, fr foundRepo) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			snapshots[i], errs[i] = collect(fr.dir, fr.rel)
-		}(i, fr)
+		jobs[i] = func() { snapshots[i], errs[i] = collect(fr.dir, fr.rel) }
 	}
-	wg.Wait()
+	parallel(scanWorkers, jobs)
 
 	for _, err := range errs {
 		if err != nil {

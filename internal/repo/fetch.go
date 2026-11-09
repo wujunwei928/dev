@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -36,18 +35,11 @@ func FetchRoot(root string, depth int) map[string]bool {
 	}
 
 	results := make([]bool, len(dirs))
-	sem := make(chan struct{}, scanWorkers)
-	var wg sync.WaitGroup
+	jobs := make([]func(), len(dirs))
 	for i, dir := range dirs {
-		wg.Add(1)
-		go func(i int, dir string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[i] = fetchOne(context.Background(), dir) != nil
-		}(i, dir)
+		jobs[i] = func() { results[i] = fetchOne(context.Background(), dir) != nil }
 	}
-	wg.Wait()
+	parallel(scanWorkers, jobs)
 
 	for i, dir := range dirs {
 		if results[i] {

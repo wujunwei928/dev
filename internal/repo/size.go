@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 )
 
@@ -65,18 +64,11 @@ func (res *ScanResult) MeasureSizes(root string) {
 
 // runSizeJobs 用独立 worker 池并发执行目录测量。
 func runSizeJobs(jobs []sizeJob) {
-	sem := make(chan struct{}, sizeWorkers)
-	var wg sync.WaitGroup
-	for _, j := range jobs {
-		wg.Add(1)
-		go func(j sizeJob) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			j.apply(dirSize(j.path))
-		}(j)
+	fns := make([]func(), len(jobs))
+	for i, j := range jobs {
+		fns[i] = func() { j.apply(dirSize(j.path)) }
 	}
-	wg.Wait()
+	parallel(sizeWorkers, fns)
 }
 
 // dirSize 尽力而为地累加 dir 下全部普通文件的表观字节数
