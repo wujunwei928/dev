@@ -925,6 +925,32 @@ func TestRepoCmdSortDefaults(t *testing.T) {
 	}
 }
 
+// 接缝 A（可释放空间口径）：可释放建议按 freeable>0 触发——容器内有已同步子仓库
+// 而顶层已同步组为空时同样提示（可释放口径不限层级）。
+func TestRepoCmdAdviceFreeableInsideContainer(t *testing.T) {
+	tr := fixture.NewTree(t)
+	tr.Container("xcx")
+	tr.CleanSynced("xcx/sub-synced")
+	out := runRepoJSON(t, tr.Root)
+
+	wantInt(t, "synced count", group(t, out, "synced")["count"], 0) // 顶层已同步组为空
+	raw, ok := out["advice"].([]any)
+	if !ok {
+		t.Fatalf("输出缺少 advice 数组: %#v", out["advice"])
+	}
+	joined := ""
+	for _, a := range raw {
+		s, ok := a.(string)
+		if !ok {
+			t.Fatalf("advice 条目不是字符串: %#v", a)
+		}
+		joined += s + "\n"
+	}
+	if !strings.Contains(joined, "已同步仓库可释放") {
+		t.Fatalf("advice 缺少可释放提示（容器内已同步也应触发）:\n%s", joined)
+	}
+}
+
 // runRepoExpectError 执行预期失败的 `dev repo --json [flags] <target>`，返回错误信息。
 func runRepoExpectError(t *testing.T, target string, flags ...string) error {
 	t.Helper()
