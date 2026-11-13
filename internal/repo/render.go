@@ -34,6 +34,9 @@ var adviceStyle = pterm.NewStyle(pterm.Bold, pterm.FgCyan)
 // 黄色提示需人工处理（罕见，名字逐个列出）。
 var brokenStyle = pterm.NewStyle(pterm.Bold, pterm.FgYellow)
 
+// detailStyle 是表格下方"分支明细"行样式：灰色弱化，不与表格主体抢注意力。
+var detailStyle = pterm.NewStyle(pterm.FgGray)
+
 // RenderReport 以 pterm 分组表格渲染报告
 // （✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程 → 📦容器汇总 → 📌非git目录 → 💡建议，
 // bare 仓库与破损仓库仅按跳过/单独计数追加一行，不进分组表格）。顶部汇总行给出仓库总数、
@@ -53,12 +56,13 @@ func RenderReport(r Report) {
 			continue
 		}
 
-		data := pterm.TableData{{"仓库", "分支", "领先", "暂存", "修改", "未跟踪", "stash", "提交", "大小", "活动"}}
+		data := pterm.TableData{{"仓库", "分支", "推送", "暂存", "修改", "未跟踪", "stash", "提交", "大小", "活动"}}
+		var details []string
 		for _, snap := range g.Repos {
 			data = append(data, []string{
 				repoLabel(snap),
 				branchLabel(snap),
-				pushState(snap),
+				pushSummary(snap),
 				strconv.Itoa(snap.Staged),
 				strconv.Itoa(snap.Modified),
 				strconv.Itoa(snap.Untracked),
@@ -67,9 +71,19 @@ func RenderReport(r Report) {
 				HumanBytes(snap.SizeBytes),
 				FormatActivity(snap.LastActivity, time.Now()),
 			})
+			if d := pushDetail(snap); d != "" {
+				details = append(details, snap.Name+" ─ "+d)
+			}
 		}
 		if err := pterm.DefaultTable.WithHasHeader().WithData(data).Render(); err != nil {
 			pterm.Error.Printfln("渲染分组 %s 失败: %v", g.Label, err)
+		}
+		// 分支明细：单元格折叠为计数的仓库，表下逐行补全（紧凑摘要+表下明细）。
+		if len(details) > 0 {
+			pterm.Println(detailStyle.Sprint("分支明细："))
+			for _, d := range details {
+				pterm.Println(detailStyle.Sprint("  " + d))
+			}
 		}
 	}
 
@@ -141,35 +155,82 @@ func repoLabel(snap Snapshot) string {
 	return snap.Name
 }
 
-// pushState 渲染"领先"列的全分支推送明细：每条未推送分支一个标记（name+N / name无upstream），
-// 末尾追加仓库级落后标记（"落后 N"，spec 故事 24 的行内附加标记，与 stash 列同风格的
-// 确定性事实；behind=0 不显示）。
-func pushState(s Snapshot) string {
+// pushSummary 渲染"推送"列的紧凑摘要：无问题显示 同步 / 落后远程 N（spec 故事 24
+// 的行内附加标记，behind=0 不显示）；单个问题完整展示（main 领先 27）；多个问题
+// 折叠为计数（N 分支未推送），完整明细由表下"分支明细"行（pushDetail）补全。
+func pushSummary(s Snapshot) string {
 	if !s.HasRemote {
 		return "-"
 	}
 	if s.ZeroCommits {
 		return "空仓库"
 	}
-	var parts []string
-	if s.Detached && !s.DetachedPushed {
-		parts = append(parts, "HEAD未推送")
+	parts, n, detached := pushParts(s)
+	switch {
+	case n == 0:
+		if s.Behind > 0 {
+			return "落后远程 " + strconv.Itoa(s.Behind)
+		}
+		return "同步"
+	case n == 1:
+		if s.Behind > 0 {
+			return parts[0] + "、落后远程 " + strconv.Itoa(s.Behind)
+		}
+		return parts[0]
+	default:
+		unit := "分支"
+		if detached {
+			unit = "项" // detached HEAD 与分支混合时按"项"计
+		}
+		return strconv.Itoa(n) + " " + unit + "未推送"
 	}
+}
+
+// pushDetail 渲染表下"分支明细"行：仅当单元格被折叠为计数（问题数 ≥2）时补全
+// 各分支明细与落后标记；单元格已完整表达时返回空串，不重复罗列。
+func pushDetail(s Snapshot) string {
+	if !s.HasRemote || s.ZeroCommits {
+		return ""
+	}
+	parts, n, _ := pushParts(s)
+	if n < 2 {
+		return ""
+	}
+	if s.Behind > 0 {
+		parts = append(parts, "落后远程 "+strconv.Itoa(s.Behind))
+	}
+	return strings.Join(parts, "；")
+}
+
+// pushParts 逐项生成推送问题描述并统计问题分支数：detached HEAD 未推送；
+// 领先分支"name 领先 N"；无 upstream 分支合并为"…从未推送"
+// （≤3 个全列，>3 个列前二 + 总数）。n 按分支计数（合并组按成员数计）。
+func pushParts(s Snapshot) (parts []string, n int, detached bool) {
+	if s.Detached && !s.DetachedPushed {
+		parts = append(parts, "HEAD 未推送")
+		n++
+		detached = true
+	}
+	var aheads, nevers []string
 	for _, b := range s.Branches {
 		switch {
 		case !b.HasUpstream:
-			parts = append(parts, b.Name+"无upstream")
+			nevers = append(nevers, b.Name)
 		case b.Ahead > 0:
-			parts = append(parts, b.Name+"+"+strconv.Itoa(b.Ahead))
+			aheads = append(aheads, b.Name+" 领先 "+strconv.Itoa(b.Ahead))
 		}
 	}
-	if s.Behind > 0 {
-		parts = append(parts, "落后 "+strconv.Itoa(s.Behind))
+	parts = append(parts, aheads...)
+	n += len(aheads)
+	switch {
+	case len(nevers) == 0:
+	case len(nevers) <= 3:
+		parts = append(parts, strings.Join(nevers, "、")+" 从未推送")
+	default:
+		parts = append(parts, nevers[0]+"、"+nevers[1]+" 等 "+strconv.Itoa(len(nevers))+" 个分支从未推送")
 	}
-	if len(parts) == 0 {
-		return "0"
-	}
-	return strings.Join(parts, "、")
+	n += len(nevers)
+	return parts, n, detached
 }
 
 // branchLabel 渲染"分支"列：detached HEAD 显示 detached@短哈希。
