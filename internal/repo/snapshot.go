@@ -20,11 +20,14 @@ type Branch struct {
 // Snapshot 是单个 git 仓库的状态快照，采集与分类的唯一契约。
 // 零值字段表示"无/0"；分类只依赖快照，不接触 git。
 type Snapshot struct {
-	Name      string   `json:"name"` // 仓库名（目标目录下的一级子目录名）
-	Path      string   `json:"path"` // 仓库绝对路径
-	Branch    string   `json:"branch"`
-	HasRemote bool     `json:"hasRemote"` // 是否配置了任何 remote
-	Branches  []Branch `json:"branches"`  // 所有本地分支的推送状态（分类与分支明细的判定口径）
+	Name       string   `json:"name"`       // 仓库名（目标目录下的一级子目录名）
+	Path       string   `json:"path"`       // 仓库绝对路径
+	Branch     string   `json:"branch"`
+	IsWorktree bool     `json:"isWorktree"` // linked worktree（git worktree）：与主仓共享对象库的重复检出
+	HasRemote  bool     `json:"hasRemote"`  // 是否配置了任何 remote
+	Branches   []Branch `json:"branches"`   // 所有本地分支的推送状态（分类与分支明细的判定口径）
+
+	commonDir string // --git-common-dir 的规范化绝对路径（同库去重的键；不出 JSON）
 
 	Detached       bool `json:"detached"`       // HEAD 处于 detached 状态（不在任何分支上）
 	DetachedPushed bool `json:"detachedPushed"` // detached HEAD 的提交是否可达任一远程跟踪引用（仅 Detached 时有意义）

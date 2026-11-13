@@ -12,6 +12,10 @@ type Report struct {
 	NonGit     NonGitSummary   `json:"nonGit"`
 	Broken     BrokenSummary   `json:"broken"` // 破损仓库汇总（不参与分组，也不计 nonGit/bare）
 	Bare       int             `json:"bare"`   // bare 仓库跳过计数（不参与分组）
+
+	// Worktrees 是去重跳过的 linked worktree 显示名（主仓在同场扫描且工作区
+	// 干净的重复视图，GLOSSARY.md）；不参与分组与仓库计数，仅提示行与名单。
+	Worktrees []string `json:"worktrees"`
 	Advice     []string        `json:"advice"` // 💡 确定性建议（纯规则生成）
 }
 
@@ -147,6 +151,10 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 	if broken == nil {
 		broken = []BrokenRepo{} // 序列化为 [] 而非 null
 	}
+	worktrees := res.WorktreeSkipped
+	if worktrees == nil {
+		worktrees = []string{} // 序列化为 [] 而非 null
+	}
 	return Report{
 		Root:       root,
 		Sort:       sortKey.String(),
@@ -156,6 +164,7 @@ func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
 		NonGit:     NonGitSummary{Count: len(nonGit), Dirs: nonGit},
 		Broken:     BrokenSummary{Count: len(broken), Repos: broken},
 		Bare:       res.Bare,
+		Worktrees:  worktrees,
 		Advice:     buildAdvice(groups, containers, freeable),
 	}
 }

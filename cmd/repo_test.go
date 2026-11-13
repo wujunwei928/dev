@@ -1231,3 +1231,70 @@ func TestRepoCmdAdvice(t *testing.T) {
 		t.Fatalf("空树 advice = %#v, want []", out["advice"])
 	}
 }
+
+// 接缝 A（worktree 去重）：linked worktree 与主仓同场扫描且工作区干净时是重复视图
+// （分支与推送状态为主仓共享事实，由主仓行表达）——不进分组不计数，跳过名单单列；
+// 脏 worktree 保留并带 isWorktree 标记（删目录即丢其独有的未提交内容）。
+func TestRepoCmdWorktreeDedupe(t *testing.T) {
+	tr := fixture.NewTree(t)
+	main := tr.UnpushedBranches("main-repo") // 未推送主仓：feat-new/feat-empty 无 upstream
+	tr.WorktreeOf(main, "wt-dir/w-clean", "ticket/1")
+	dirty := tr.WorktreeOf(main, "wt-dir/w-dirty", "ticket/2")
+	tr.Write(dirty, "untracked.txt", "脏 worktree\n")
+	out := runRepoJSON(t, tr.Root)
+
+	// 跳过名单：只有干净视图
+	if wts, ok := out["worktrees"].([]any); !ok || len(wts) != 1 || wts[0] != "wt-dir/w-clean" {
+		t.Fatalf("worktrees = %#v, want [wt-dir/w-clean]", out["worktrees"])
+	}
+
+	// ⚠️未推送：主仓 + 脏 worktree 各一行，干净视图不重复出现
+	g := group(t, out, "unpushed")
+	wantInt(t, "unpushed count", g["count"], 2)
+	for _, r := range reposOf(t, g) {
+		if r["name"] == "wt-dir/w-clean" {
+			t.Fatalf("干净 worktree 不应进分组: %#v", r)
+		}
+	}
+	wd := repoNamed(t, g, "wt-dir/w-dirty")
+	if wd["isWorktree"] != true {
+		t.Fatalf("w-dirty isWorktree = %v, want true: %#v", wd["isWorktree"], wd)
+	}
+	wantInt(t, "w-dirty untracked", wd["untracked"], 1)
+
+	// 汇总与容器：跳过视图不计仓库数、不虚增容器子仓库数
+	if s, ok := out["summary"].(map[string]any); !ok {
+		t.Fatalf("输出缺少 summary: %#v", out["summary"])
+	} else {
+		wantInt(t, "summary repos", s["repos"], 2) // 主仓 + 脏 worktree
+	}
+	conts, ok := out["containers"].([]any)
+	if !ok || len(conts) != 1 {
+		t.Fatalf("containers = %#v, want 1 个", out["containers"])
+	}
+	if c, ok := conts[0].(map[string]any); !ok || c["name"] != "wt-dir" {
+		t.Fatalf("container[0] = %#v, want wt-dir", conts[0])
+	} else {
+		wantInt(t, "wt-dir 子仓库数", c["repos"], 1)
+	}
+}
+
+// 接缝 A（worktree 去重）：主仓不在扫描范围内时，worktree 是同库在场内的唯一视图，
+// 保留不跳过（新建分支无 upstream，归未推送）。
+func TestRepoCmdWorktreeOrphanKept(t *testing.T) {
+	tr := fixture.NewTree(t)
+	// 主仓建在扫描根之外，扫描范围内只有它的 worktree
+	mainDir := tr.PushedOutside("solo")
+	tr.WorktreeOf(mainDir, "wt-dir/w-solo", "ticket/9")
+	out := runRepoJSON(t, tr.Root)
+
+	// 主仓不在场：无跳过，worktree 作为唯一视图保留
+	if wts, ok := out["worktrees"].([]any); !ok || len(wts) != 0 {
+		t.Fatalf("worktrees = %#v, want []", out["worktrees"])
+	}
+	g := group(t, out, "unpushed")
+	wantInt(t, "unpushed count", g["count"], 1)
+	if s := repoNamed(t, g, "wt-dir/w-solo"); s["isWorktree"] != true {
+		t.Fatalf("w-solo isWorktree = %v, want true: %#v", s["isWorktree"], s)
+	}
+}

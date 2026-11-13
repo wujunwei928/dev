@@ -378,6 +378,42 @@ func (tr *Tree) UnpushedN(name string, n int) string {
 	return repo
 }
 
+// WorktreeOf 为主仓 mainDir（绝对路径，可在 Root 外）在相对 Root 的 path 处检出
+// 一个 linked worktree，停在新分支 branch（自主仓当前 HEAD 创建），工作区干净。
+// 用于 worktree 去重场景：path 放容器子路径即得 "容器/wt" 形态的子仓库。
+func (tr *Tree) WorktreeOf(mainDir, path, branch string) string {
+	tr.TB.Helper()
+	wt := filepath.Join(tr.Root, filepath.FromSlash(path))
+	// 正斜杠避免 Windows 反斜杠歧义；目标目录由 git 创建，父目录（容器）需先存在。
+	if err := os.MkdirAll(filepath.Dir(wt), 0o755); err != nil {
+		tr.TB.Fatalf("创建 worktree 父目录失败: %v", err)
+	}
+	tr.git(mainDir, "worktree", "add", "-b", branch, filepath.ToSlash(wt))
+	return wt
+}
+
+// PushedOutside 在扫描根之外（tr.tmp 下）造一个"已同步"仓库并返回绝对路径：
+// worktree 孤儿场景（主仓不在扫描范围内）用——主仓必须在 Root 外才能验证保留规则。
+func (tr *Tree) PushedOutside(name string) string {
+	tr.TB.Helper()
+	repo := filepath.Join(tr.tmp, "outside", name)
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		tr.TB.Fatalf("创建仓库目录失败: %v", err)
+	}
+	tr.git(repo, "init", "-b", "main")
+	tr.write(repo, "README.md", "hello\n")
+	tr.git(repo, "add", ".")
+	tr.git(repo, "commit", "-m", "init")
+	tr.pushOrigin(name, repo)
+	return repo
+}
+
+// Write 在 dir 下写一个文件（未跟踪即制造脏工作区，如让保留的 worktree 带独有变更）。
+func (tr *Tree) Write(dir, name, content string) {
+	tr.TB.Helper()
+	tr.write(dir, name, content)
+}
+
 // git 在 dir 下执行 git 命令，失败即中止测试。
 func (tr *Tree) git(dir string, args ...string) {
 	tr.TB.Helper()

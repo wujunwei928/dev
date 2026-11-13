@@ -32,12 +32,16 @@ type Container struct {
 
 // ScanResult 是 Scan 的产出、BuildReport 的全部输入：
 // 顶层仓库、容器（子仓库快照原样保留，归类与"已同步不逐条列出"的抑制由报告层决定）、
-// 非 git 顶层目录、bare 仓库跳过计数。
+// 非 git 顶层目录、bare 仓库跳过计数、跳过的重复 worktree 视图名单。
 type ScanResult struct {
 	Repos      []Snapshot  // 顶层仓库（Name 为一级目录名）
 	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内，嵌套同理）
 	Containers []Container // 容器目录（子树仅含 bare 仓库的顶层目录也是 0 子仓库容器）
 	Bare       int         // bare 仓库跳过计数（顶层 + 容器内嵌套；不参与分组，也不算非 git 目录）
+
+	// WorktreeSkipped 是去重跳过的 linked worktree 显示名（主仓在同场扫描且工作区
+	// 干净的重复视图，见 dedupeWorktrees）；不计仓库数、不进分组，仅提示行与 JSON 名单。
+	WorktreeSkipped []string
 
 	bareDirs      []string // 顶层 bare 仓库目录名（仅大小计算用；嵌套 bare 已含在容器整体大小内，不重复计）
 	topLevelBytes int64    // 顶层条目（仓库+容器+bare+非git）大小合计，MeasureSizes 填写
@@ -115,16 +119,21 @@ func Scan(root string, depth int) (ScanResult, error) {
 	}
 	snapshots := collectAll(all)
 
-	res.Repos = append([]Snapshot{}, snapshots[:len(top)]...)
+	// worktree 去重（GLOSSARY.md）：主仓索引跨顶层与容器统一建立，再按段过滤，
+	// 保持顶层/容器的分段对齐。
+	mains := commonDirsOfMains(snapshots)
+	res.Repos = filterWorktrees(snapshots[:len(top)], mains, &res.WorktreeSkipped)
 	idx := len(top)
 	for _, p := range plans {
 		end := idx + len(p.repos)
+		kept := filterWorktrees(snapshots[idx:end], mains, &res.WorktreeSkipped)
 		res.Containers = append(res.Containers, Container{
 			Name:  p.name,
-			Repos: append([]Snapshot{}, snapshots[idx:end]...),
+			Repos: kept,
 		})
 		idx = end
 	}
+	sort.Strings(res.WorktreeSkipped)
 
 	sort.Slice(res.Repos, func(a, b int) bool { return res.Repos[a].Name < res.Repos[b].Name })
 	sort.Slice(res.Containers, func(a, b int) bool { return res.Containers[a].Name < res.Containers[b].Name })
@@ -134,6 +143,35 @@ func Scan(root string, depth int) (ScanResult, error) {
 	}
 	sort.Strings(res.NonGit)
 	return res, nil
+}
+
+// commonDirsOfMains 建立主仓索引：采集成功且非 worktree 的快照按 commonDir 记录，
+// 供 worktree 判定"主仓是否在同一场扫描内"（顶层与容器内不限层级）。
+func commonDirsOfMains(snaps []Snapshot) map[string]bool {
+	mains := make(map[string]bool, len(snaps))
+	for _, s := range snaps {
+		if s.CollectErr == "" && !s.IsWorktree && s.commonDir != "" {
+			mains[s.commonDir] = true
+		}
+	}
+	return mains
+}
+
+// filterWorktrees 过滤段内重复的 linked worktree：主仓在同场扫描（mains 命中）且
+// 工作区干净（无 staged/modified/untracked；stash 与分支状态为主仓共享事实，由主仓行
+// 表达）的 worktree 是重复视图，跳过并记名；脏 worktree 与主仓不在场的 worktree 保留
+// ——前者有独有的未提交内容（删目录即丢失），后者是同库在场内的唯一视图。
+func filterWorktrees(seg []Snapshot, mains map[string]bool, skipped *[]string) []Snapshot {
+	kept := make([]Snapshot, 0, len(seg))
+	for _, s := range seg {
+		if s.IsWorktree && s.commonDir != "" && s.CollectErr == "" &&
+			mains[s.commonDir] && s.DirtyFiles() == 0 {
+			*skipped = append(*skipped, s.Name)
+			continue
+		}
+		kept = append(kept, s)
+	}
+	return kept
 }
 
 // discover 递归发现 dir 子树内的 git 仓库与 bare 仓库：budget 为 dir 下还能下钻的
@@ -215,6 +253,7 @@ func collect(dir, name string) (Snapshot, error) {
 	}
 	snap.HasRemote = strings.TrimSpace(out) != ""
 
+	snap.fillGitIdentity(dir)
 	snap.fillHeadState(dir)
 	snap.fillBranches(dir)
 	snap.fillStash(dir)
@@ -239,6 +278,31 @@ func collect(dir, name string) (Snapshot, error) {
 		}
 	}
 	return snap, nil
+}
+
+// fillGitIdentity 采集 git 目录身份：--git-dir 与 --git-common-dir 规范化为绝对
+// 路径后不相等即为 linked worktree（与主仓共享对象库的重复检出）；commonDir 作为
+// 同库去重键（主仓的 commonDir 即其 .git 目录）。失败保持零值——去重按普通仓库处理。
+func (s *Snapshot) fillGitIdentity(dir string) {
+	gd, errG := gitOut(dir, "rev-parse", "--git-dir")
+	cd, errC := gitOut(dir, "rev-parse", "--git-common-dir")
+	if errG != nil || errC != nil {
+		return
+	}
+	s.commonDir = absGitDir(dir, strings.TrimSpace(cd))
+	s.IsWorktree = absGitDir(dir, strings.TrimSpace(gd)) != s.commonDir
+}
+
+// absGitDir 把 rev-parse 输出的 git 路径规范化为绝对路径（相对输出按仓库根拼接），
+// 统一分隔符后比较，避免同一路径因 / 与 \ 或相对绝对写法被误判为不同。
+func absGitDir(dir, p string) string {
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	return filepath.Clean(p)
 }
 
 // fillHeadState 采集 HEAD 状态：分支名、detached、零提交（unborn HEAD）。

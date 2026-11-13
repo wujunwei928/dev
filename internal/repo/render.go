@@ -39,7 +39,8 @@ var detailStyle = pterm.NewStyle(pterm.FgGray)
 
 // RenderReport 以 pterm 分组表格渲染报告
 // （✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程 → 📦容器汇总 → 📌非git目录 → 💡建议，
-// bare 仓库与破损仓库仅按跳过/单独计数追加一行，不进分组表格）。顶部汇总行给出仓库总数、
+// bare 仓库与破损仓库仅按跳过/单独计数追加一行，不进分组表格；重复 worktree 视图
+// 去重后同样只追加一行跳过名单）。顶部汇总行给出仓库总数、
 // 总占用（顶层条目合计）与可释放空间（已同步仓库合计，GLOSSARY.md 不限层级：
 // 含容器内不逐条列出的已同步子仓库）。
 func RenderReport(r Report) {
@@ -126,6 +127,10 @@ func RenderReport(r Report) {
 	if r.Bare > 0 {
 		pterm.Println(pterm.NewStyle(pterm.FgGray).Sprint("bare 仓库（" + strconv.Itoa(r.Bare) + "）已跳过"))
 	}
+	if len(r.Worktrees) > 0 { // 与 bare 跳过行同款灰字：重复视图已由主仓行表达，此处仅交代去向
+		pterm.Println(detailStyle.Sprint("重复 worktree（" + strconv.Itoa(len(r.Worktrees)) +
+			"）已跳过（主仓已统计）：" + strings.Join(r.Worktrees, "、")))
+	}
 
 	pterm.Println()
 	pterm.Println(adviceStyle.Sprint("💡建议（" + strconv.Itoa(len(r.Advice)) + "）"))
@@ -146,13 +151,18 @@ func FormatActivity(t ActivityTime, now time.Time) string {
 	return at.Format("2006-01")
 }
 
-// repoLabel 渲染仓库列：--fetch 模式下 fetch 失败的仓库追加 ⚠ 远程未验证 行内标记，
+// repoLabel 渲染仓库列：保留的 worktree（脏或主仓不在场）追加（worktree）标记，
+// --fetch 模式下 fetch 失败的仓库追加 ⚠ 远程未验证 行内标记，
 // 提示本地判定未经过远程验证（归类不变，仍按本地数据）。
 func repoLabel(snap Snapshot) string {
-	if snap.FetchFailed {
-		return snap.Name + " ⚠ 远程未验证"
+	label := snap.Name
+	if snap.IsWorktree {
+		label += "（worktree）"
 	}
-	return snap.Name
+	if snap.FetchFailed {
+		label += " ⚠ 远程未验证"
+	}
+	return label
 }
 
 // pushSummary 渲染"推送"列的紧凑摘要：无问题显示 同步 / 落后远程 N（spec 故事 24
