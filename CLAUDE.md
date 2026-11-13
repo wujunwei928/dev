@@ -132,6 +132,10 @@ The project uses pre-commit hooks for code quality:
 
 ## Agent skills
 
+本仓库的 agent 约定统一维护在 AGENTS.md：
+
+@AGENTS.md
+
 ### Issue tracker
 
 Issues 追踪于 GitHub Issues（wujunwei928/dev），全部操作走 `gh` CLI。见 `docs/agents/issue-tracker.md`。

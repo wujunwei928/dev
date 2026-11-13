@@ -1,0 +1,373 @@
+package repo
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// scanWorkers 是仓库级采集的并发度。
+const scanWorkers = 8
+
+// DefaultDepth 是默认扫描深度：顶层仓库 + 容器下钻一层，共两层。
+const DefaultDepth = 2
+
+// foundRepo 是发现阶段记录的一个仓库：磁盘路径与相对 root 的显示路径。
+type foundRepo struct {
+	dir string
+	rel string // 相对 root 的正斜杠路径；容器子仓库形如 "xcx/app-a"
+}
+
+// Container 是容器目录（GLOSSARY.md）：本身非 git、子树内含仓库的顶层目录。
+type Container struct {
+	Name      string     // 容器目录名（顶层目录名）
+	Repos     []Snapshot // 子树内全部子仓库快照，Name 带 "容器/" 前缀
+	SizeBytes int64      // 容器整个目录（含全部子仓库）的字节数，MeasureSizes 填写
+}
+
+// ScanResult 是 Scan 的产出、BuildReport 的全部输入：
+// 顶层仓库、容器（子仓库快照原样保留，归类与"已同步不逐条列出"的抑制由报告层决定）、
+// 非 git 顶层目录、bare 仓库跳过计数。
+type ScanResult struct {
+	Repos      []Snapshot  // 顶层仓库（Name 为一级目录名）
+	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内，嵌套同理）
+	Containers []Container // 容器目录（子树仅含 bare 仓库的顶层目录也是 0 子仓库容器）
+	Bare       int         // bare 仓库跳过计数（顶层 + 容器内嵌套；不参与分组，也不算非 git 目录）
+
+	bareDirs      []string // 顶层 bare 仓库目录名（仅大小计算用；嵌套 bare 已含在容器整体大小内，不重复计）
+	topLevelBytes int64    // 顶层条目（仓库+容器+bare+非git）大小合计，MeasureSizes 填写
+}
+
+// containerPlan 是发现阶段的一个容器规划：顶层目录名 + 子树内发现的仓库。
+type containerPlan struct {
+	name  string
+	repos []foundRepo
+}
+
+// discoverAll 发现 root 下至多 depth 层的仓库与容器规划，Scan 与 FetchRoot
+// 共用同一发现逻辑（保证 fetch 与统计看到同一批仓库）。只做文件系统判断，不调 git。
+// bare 仓库跳过并单独计数（返回目录名），不下钻也不算非 git 目录——顶层与嵌套同口径
+// （嵌套 bare 计入 nestedBare，其大小已含在所属容器整体大小内，不再单独累计）。
+func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit, bareDirs, nestedBare []string, err error) {
+	if depth < 1 {
+		depth = 1
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil, nil, nil, nil, fmt.Errorf("读取目录 %s: %w", root, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		dir := filepath.Join(root, name)
+		if isGitDir(dir) {
+			top = append(top, foundRepo{dir: dir, rel: name})
+			continue
+		}
+		if isBareDir(dir) {
+			bareDirs = append(bareDirs, name)
+			continue
+		}
+		var subs []foundRepo
+		var subBare []string
+		if depth > 1 {
+			discover(dir, name, depth-1, &subs, &subBare)
+		}
+		if len(subs) == 0 && len(subBare) == 0 {
+			nonGit = append(nonGit, name)
+			continue
+		}
+		// 子树内含仓库或 bare 仓库即为容器（bare 不算非 git，与顶层口径一致；
+		// 仅含 bare 的容器没有子仓库条目，大小照常按容器整体计入总占用）。
+		plans = append(plans, containerPlan{name: name, repos: subs})
+		nestedBare = append(nestedBare, subBare...)
+	}
+	return top, plans, nonGit, bareDirs, nestedBare, nil
+}
+
+// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
+// 更深层级时本身非 git 但子树（深度内）含仓库或 bare 的顶层目录视为容器，
+// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并计数
+// （顶层与嵌套同口径）；其余顶层目录计入 nonGit。不进入任何仓库内部。
+// 单个仓库采集失败捕获为破损仓库（CollectErr），不中止扫描；仅 root 不可读时返回错误。
+// 只统计，不做任何修改。输出按名字排序保证确定。
+func Scan(root string, depth int) (ScanResult, error) {
+	var res ScanResult
+	top, plans, nonGit, bareDirs, nestedBare, err := discoverAll(root, depth)
+	if err != nil {
+		return res, err
+	}
+	res.NonGit = nonGit
+	res.Bare = len(bareDirs) + len(nestedBare)
+	res.bareDirs = bareDirs
+
+	// 采集阶段：全部仓库并发快照（顶层 + 容器子仓库），顺序与发现顺序一致。
+	all := append([]foundRepo{}, top...)
+	for _, p := range plans {
+		all = append(all, p.repos...)
+	}
+	snapshots := collectAll(all)
+
+	res.Repos = append([]Snapshot{}, snapshots[:len(top)]...)
+	idx := len(top)
+	for _, p := range plans {
+		end := idx + len(p.repos)
+		res.Containers = append(res.Containers, Container{
+			Name:  p.name,
+			Repos: append([]Snapshot{}, snapshots[idx:end]...),
+		})
+		idx = end
+	}
+
+	sort.Slice(res.Repos, func(a, b int) bool { return res.Repos[a].Name < res.Repos[b].Name })
+	sort.Slice(res.Containers, func(a, b int) bool { return res.Containers[a].Name < res.Containers[b].Name })
+	for i := range res.Containers {
+		subs := res.Containers[i].Repos
+		sort.Slice(subs, func(a, b int) bool { return subs[a].Name < subs[b].Name })
+	}
+	sort.Strings(res.NonGit)
+	return res, nil
+}
+
+// discover 递归发现 dir 子树内的 git 仓库与 bare 仓库：budget 为 dir 下还能下钻的
+// 层数，rel 为 dir 相对 root 的正斜杠路径。仓库是统计单元，不进入其内部；
+// bare 与顶层同口径——计数（记入 bare）、不下钻、不计非 git；
+// 无法读取的目录按其中无仓库处理。
+func discover(dir, rel string, budget int, out *[]foundRepo, bare *[]string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		child := filepath.Join(dir, name)
+		childRel := rel + "/" + name
+		if isGitDir(child) {
+			*out = append(*out, foundRepo{dir: child, rel: childRel})
+			continue
+		}
+		if isBareDir(child) {
+			*bare = append(*bare, childRel)
+			continue
+		}
+		if budget > 1 {
+			discover(child, childRel, budget-1, out, bare)
+		}
+	}
+}
+
+// collectAll 并发采集快照（worker 池限流），结果顺序与输入一致。
+// 单个仓库采集失败不中止整场扫描：错误捕获进该仓库快照的 CollectErr
+// （破损仓库，如 .git 为空目录 git 不认），其余仓库照常采集，由报告层单独汇总。
+func collectAll(repos []foundRepo) []Snapshot {
+	snapshots := make([]Snapshot, len(repos))
+	jobs := make([]func(), len(repos))
+	for i, fr := range repos {
+		jobs[i] = func() {
+			snap, err := collect(fr.dir, fr.rel)
+			if err != nil {
+				snap.CollectErr = err.Error()
+			}
+			snapshots[i] = snap
+		}
+	}
+	parallel(scanWorkers, jobs)
+	return snapshots
+}
+
+// isGitDir 判断目录是否为 git 仓库：.git 存在即可（目录或 linked worktree 的文件）。
+func isGitDir(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+// isBareDir 判断目录是否为 bare 仓库：无 .git 子项，直接含 HEAD 文件与 objects/refs 目录。
+func isBareDir(dir string) bool {
+	if fi, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil || fi.IsDir() {
+		return false
+	}
+	for _, sub := range []string{"objects", "refs"} {
+		fi, err := os.Stat(filepath.Join(dir, sub))
+		if err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// collect 在单个仓库上执行本地判定的 git 采集，不接触网络。
+func collect(dir, name string) (Snapshot, error) {
+	snap := Snapshot{Name: name, Path: dir, Branches: []Branch{}}
+
+	out, err := gitOut(dir, "remote")
+	if err != nil {
+		return snap, fmt.Errorf("采集 %s 远程配置: %w", name, err)
+	}
+	snap.HasRemote = strings.TrimSpace(out) != ""
+
+	snap.fillHeadState(dir)
+	snap.fillBranches(dir)
+	snap.fillStash(dir)
+	snap.fillCommitStats(dir)
+
+	status, err := gitOut(dir, "status", "--porcelain")
+	if err != nil {
+		return snap, fmt.Errorf("采集 %s 工作区状态: %w", name, err)
+	}
+	for _, line := range strings.Split(status, "\n") {
+		if len(line) < 2 {
+			continue
+		}
+		x, y := line[0], line[1]
+		switch {
+		case x == '?':
+			snap.Untracked++
+		case x != ' ':
+			snap.Staged++
+		case y != ' ':
+			snap.Modified++
+		}
+	}
+	return snap, nil
+}
+
+// fillHeadState 采集 HEAD 状态：分支名、detached、零提交（unborn HEAD）。
+func (s *Snapshot) fillHeadState(dir string) {
+	if _, err := gitOut(dir, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
+		// 零提交（unborn HEAD）：无推送判定，分支名取 symbolic-ref（尽力而为）。
+		s.ZeroCommits = true
+		if b, err := gitOut(dir, "symbolic-ref", "--short", "HEAD"); err == nil {
+			s.Branch = strings.TrimSpace(b)
+		}
+		return
+	}
+	b, err := gitOut(dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return
+	}
+	s.Branch = strings.TrimSpace(b)
+	if s.Branch != "HEAD" {
+		return
+	}
+	// detached HEAD：分支列显示短哈希；提交是否可达任一远程跟踪引用决定归档。
+	s.Detached = true
+	if sha, err := gitOut(dir, "rev-parse", "--short", "HEAD"); err == nil {
+		s.Branch = strings.TrimSpace(sha)
+	}
+	if out, err := gitOut(dir, "branch", "-r", "--contains", "HEAD"); err == nil {
+		s.DetachedPushed = strings.TrimSpace(out) != ""
+	}
+}
+
+// fillBranches 用 for-each-ref 采集所有本地分支的 upstream 与领先数（本地判定），
+// 并派生当前分支的展示用快照值（HasUpstream/Ahead）。
+func (s *Snapshot) fillBranches(dir string) {
+	out, err := gitOut(dir, "for-each-ref",
+		"--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+		"refs/heads/")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.SplitN(line, "\t", 3)
+		b := Branch{Name: fields[0]}
+		track := ""
+		if len(fields) > 1 {
+			b.HasUpstream = fields[1] != ""
+		}
+		if len(fields) > 2 {
+			// upstream:track 形如 "[ahead 1]"、"[ahead 1, behind 2]"、"[gone]"，同步时为空。
+			// 本机 git 不支持 tracknobracket 原子，剥掉方括号再解析。
+			track = strings.Trim(fields[2], "[]")
+		}
+		// upstream 配置存在但 remote-tracking 引用已消失（gone）：视为未推送。
+		if track == "gone" {
+			b.HasUpstream = false
+		}
+		b.Ahead, b.Behind = parseTrack(track)
+		s.Branches = append(s.Branches, b)
+		if b.HasUpstream {
+			s.Behind += b.Behind // 落后只对有 upstream 的分支有意义，累计为仓库级标记
+		}
+		if !s.Detached && b.Name == s.Branch {
+			s.HasUpstream, s.Ahead = b.HasUpstream, b.Ahead
+		}
+	}
+}
+
+// fillCommitStats 采集 HEAD 可达提交总数与最后活动时间（HEAD 的 committer 时间）。
+// 零提交仓库两者保持零值。
+func (s *Snapshot) fillCommitStats(dir string) {
+	if s.ZeroCommits {
+		return
+	}
+	if out, err := gitOut(dir, "rev-list", "--count", "HEAD"); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(out)); err == nil {
+			s.CommitCount = n
+		}
+	}
+	if out, err := gitOut(dir, "show", "-s", "--format=%cI", "HEAD"); err == nil {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(out)); err == nil {
+			s.LastActivity = ActivityTime(t)
+		}
+	}
+}
+
+// fillStash 统计 stash 条目数（行内附加标记，非空计入未提交变更）。
+func (s *Snapshot) fillStash(dir string) {
+	out, err := gitOut(dir, "stash", "list")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line != "" {
+			s.Stash++
+		}
+	}
+}
+
+// parseTrack 解析 track 形如 "ahead 3"、"behind 2"、"ahead 1, behind 2"，
+// 返回领先与落后提交数（未提及或 gone 均为 0）。
+func parseTrack(track string) (ahead, behind int) {
+	for _, part := range strings.Split(track, ",") {
+		part = strings.TrimSpace(part)
+		if n, ok := strings.CutPrefix(part, "ahead "); ok {
+			if count, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+				ahead = count
+			}
+		}
+		if n, ok := strings.CutPrefix(part, "behind "); ok {
+			if count, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+				behind = count
+			}
+		}
+	}
+	return ahead, behind
+}
+
+// gitOut 在 dir 下执行 git 子命令，返回标准输出。
+func gitOut(dir string, args ...string) (string, error) {
+	full := append([]string{"-C", dir}, args...)
+	cmd := exec.Command("git", full...)
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return string(out), nil
+}
