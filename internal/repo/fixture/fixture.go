@@ -1,4 +1,4 @@
-// Package fixture 用真实 git 构造测试仓库树（接缝 A 集成测试专用）。
+// Package fixture 用真实 git 构造测试仓库树（Stat 行为测试与 cmd 的 --json 契约测试共用）。
 // 所有 git 调用走隔离配置（GIT_CONFIG_NOSYSTEM + 临时全局配置），
 // 保证 fixture 行为与本机 git 配置（autocrlf、签名等）无关。
 package fixture
