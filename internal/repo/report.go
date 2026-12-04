@@ -74,14 +74,15 @@ type BrokenSummary struct {
 // groupOrder 是定案的输出节序：✅已同步 → ⚠️未推送 → 📝未提交变更 → 🚨无远程。
 var groupOrder = []Category{CategorySynced, CategoryUnpushed, CategoryDirty, CategoryNoRemote}
 
-// BuildReport 对扫描结果做互斥归档并按固定节序组装报告，sortKey 决定分组内排序
+// buildReport 对采集结果做互斥归档并按固定节序组装报告，sortKey 决定分组内排序
 // （SortDefault 时各组用默认键，见 sortGroupRepos）。
 // 容器内红牌子仓库以 "容器/仓库" 前缀进对应分类节；
 // 已同步子仓库只在容器汇总计数，不逐条列出（GLOSSARY.md 容器目录），
 // 其大小并入可释放空间（GLOSSARY：已同步类仓库合计，不限层级）。
 // 破损仓库（CollectErr 非空）不进四类分组也不进容器红牌口径，单独汇总进 Broken。
-// bare 是跳过计数的 bare 仓库数（见 ScanResult.Bare）。
-func BuildReport(root string, res ScanResult, sortKey SortKey) Report {
+// bare 是跳过计数的 bare 仓库数（见 scanResult.Bare）。
+func buildReport(res scanResult, sortKey SortKey) Report {
+	root := res.root
 	byCategory := make(map[Category][]Snapshot)
 	add := func(c Category, s Snapshot) { byCategory[c] = append(byCategory[c], s) }
 
@@ -200,8 +201,8 @@ func buildAdvice(groups []Group, containers []ContainerStat, freeable int64) []s
 	return advice
 }
 
-// buildSummary 组装顶部汇总块。freeable 为已同步组合计大小（BuildReport 内算得）。
-func buildSummary(res ScanResult, subRepos int, freeable int64) Summary {
+// buildSummary 组装顶部汇总块。freeable 为已同步组合计大小（buildReport 内算得）。
+func buildSummary(res scanResult, subRepos int, freeable int64) Summary {
 	return Summary{
 		Repos:         len(res.Repos) + subRepos,
 		SubRepos:      subRepos,

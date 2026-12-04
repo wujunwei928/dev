@@ -17,26 +17,29 @@ const scanWorkers = 8
 // DefaultDepth 是默认扫描深度：顶层仓库 + 容器下钻一层，共两层。
 const DefaultDepth = 2
 
-// foundRepo 是发现阶段记录的一个仓库：磁盘路径与相对 root 的显示路径。
+// foundRepo 是发现阶段记录的一个仓库：磁盘路径、相对 root 的显示路径，
+// 以及联网判定时随 discovery.fetchAll 写入的 fetch 失败标记。
 type foundRepo struct {
-	dir string
-	rel string // 相对 root 的正斜杠路径；容器子仓库形如 "xcx/app-a"
+	dir         string
+	rel         string // 相对 root 的正斜杠路径；容器子仓库形如 "xcx/app-a"
+	fetchFailed bool   // 联网判定时 fetch 失败（⚠ 远程未验证），随发现项带进快照
 }
 
-// Container 是容器目录（GLOSSARY.md）：本身非 git、子树内含仓库的顶层目录。
-type Container struct {
+// container 是容器目录（GLOSSARY.md）：本身非 git、子树内含仓库的顶层目录。
+type container struct {
 	Name      string     // 容器目录名（顶层目录名）
 	Repos     []Snapshot // 子树内全部子仓库快照，Name 带 "容器/" 前缀
-	SizeBytes int64      // 容器整个目录（含全部子仓库）的字节数，MeasureSizes 填写
+	SizeBytes int64      // 容器整个目录（含全部子仓库）的字节数，measureSizes 填写
 }
 
-// ScanResult 是 Scan 的产出、BuildReport 的全部输入：
+// scanResult 是采集的产出、归档的全部输入：
 // 顶层仓库、容器（子仓库快照原样保留，归类与"已同步不逐条列出"的抑制由报告层决定）、
 // 非 git 顶层目录、bare 仓库跳过计数、跳过的重复 worktree 视图名单。
-type ScanResult struct {
+// 由 scan 产出，measureSizes 补齐大小后交给 buildReport。
+type scanResult struct {
 	Repos      []Snapshot  // 顶层仓库（Name 为一级目录名）
 	NonGit     []string    // 非 git 且子树无仓库的顶层目录名（bare 仓库不算在内，嵌套同理）
-	Containers []Container // 容器目录（子树仅含 bare 仓库的顶层目录也是 0 子仓库容器）
+	Containers []container // 容器目录（子树仅含 bare 仓库的顶层目录也是 0 子仓库容器）
 	Bare       int         // bare 仓库跳过计数（顶层 + 容器内嵌套；不参与分组，也不算非 git 目录）
 
 	// WorktreeSkipped 是去重跳过的 linked worktree 显示名（主仓在同场扫描且工作区
@@ -44,7 +47,8 @@ type ScanResult struct {
 	WorktreeSkipped []string
 
 	bareDirs      []string // 顶层 bare 仓库目录名（仅大小计算用；嵌套 bare 已含在容器整体大小内，不重复计）
-	topLevelBytes int64    // 顶层条目（仓库+容器+bare+非git）大小合计，MeasureSizes 填写
+	topLevelBytes int64    // 顶层条目（仓库+容器+bare+非git）大小合计，measureSizes 填写
+	root          string   // 被统计的目标目录：measureSizes 拼容器/bare/非git 路径、报告的 Root 取自这里
 }
 
 // containerPlan 是发现阶段的一个容器规划：顶层目录名 + 子树内发现的仓库。
@@ -53,17 +57,27 @@ type containerPlan struct {
 	repos []foundRepo
 }
 
-// discoverAll 发现 root 下至多 depth 层的仓库与容器规划，Scan 与 FetchRoot
-// 共用同一发现逻辑（保证 fetch 与统计看到同一批仓库）。只做文件系统判断，不调 git。
-// bare 仓库跳过并单独计数（返回目录名），不下钻也不算非 git 目录——顶层与嵌套同口径
-// （嵌套 bare 计入 nestedBare，其大小已含在所属容器整体大小内，不再单独累计）。
-func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan, nonGit, bareDirs, nestedBare []string, err error) {
-	if depth < 1 {
-		depth = 1
-	}
+// discovery 是一次目录发现的结果（discoverAll）：联网判定（fetchAll）与采集（scan）
+// 共用同一份，fetch 与统计看到同一批仓库。
+type discovery struct {
+	top        []foundRepo
+	plans      []containerPlan
+	nonGit     []string
+	bareDirs   []string // 顶层 bare 仓库目录名
+	nestedBare []string // 容器内嵌套的 bare 仓库
+}
+
+// discoverAll 发现 root 下至多 depth 层的仓库与容器规划：depth 1 仅扫一级（容器不下钻）；
+// 更深层级时本身非 git 但子树（深度内）含仓库或 bare 的顶层目录视为容器
+// （默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并单独计数，不下钻也不算
+// 非 git 目录——顶层与嵌套同口径（嵌套 bare 计入 nestedBare，其大小已含在所属容器整体
+// 大小内，不再单独累计）；其余顶层目录计入 nonGit。不进入任何仓库内部。
+// 只做文件系统判断，不调 git；调用方保证 depth >= 1。
+func discoverAll(root string, depth int) (discovery, error) {
+	var d discovery
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("读取目录 %s: %w", root, err)
+		return d, fmt.Errorf("读取目录 %s: %w", root, err)
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -72,11 +86,11 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 		name := entry.Name()
 		dir := filepath.Join(root, name)
 		if isGitDir(dir) {
-			top = append(top, foundRepo{dir: dir, rel: name})
+			d.top = append(d.top, foundRepo{dir: dir, rel: name})
 			continue
 		}
 		if isBareDir(dir) {
-			bareDirs = append(bareDirs, name)
+			d.bareDirs = append(d.bareDirs, name)
 			continue
 		}
 		var subs []foundRepo
@@ -85,36 +99,31 @@ func discoverAll(root string, depth int) (top []foundRepo, plans []containerPlan
 			discover(dir, name, depth-1, &subs, &subBare)
 		}
 		if len(subs) == 0 && len(subBare) == 0 {
-			nonGit = append(nonGit, name)
+			d.nonGit = append(d.nonGit, name)
 			continue
 		}
 		// 子树内含仓库或 bare 仓库即为容器（bare 不算非 git，与顶层口径一致；
 		// 仅含 bare 的容器没有子仓库条目，大小照常按容器整体计入总占用）。
-		plans = append(plans, containerPlan{name: name, repos: subs})
-		nestedBare = append(nestedBare, subBare...)
+		d.plans = append(d.plans, containerPlan{name: name, repos: subs})
+		d.nestedBare = append(d.nestedBare, subBare...)
 	}
-	return top, plans, nonGit, bareDirs, nestedBare, nil
+	return d, nil
 }
 
-// Scan 扫描 root 下至多 depth 层：depth 1 仅扫一级（容器不下钻）；
-// 更深层级时本身非 git 但子树（深度内）含仓库或 bare 的顶层目录视为容器，
-// 递归采集其子仓库（默认 DefaultDepth = 2，即容器下钻一层）；bare 仓库跳过并计数
-// （顶层与嵌套同口径）；其余顶层目录计入 nonGit。不进入任何仓库内部。
-// 单个仓库采集失败捕获为破损仓库（CollectErr），不中止扫描；仅 root 不可读时返回错误。
-// 只统计，不做任何修改。输出按名字排序保证确定。
-func Scan(root string, depth int) (ScanResult, error) {
-	var res ScanResult
-	top, plans, nonGit, bareDirs, nestedBare, err := discoverAll(root, depth)
-	if err != nil {
-		return res, err
-	}
-	res.NonGit = nonGit
-	res.Bare = len(bareDirs) + len(nestedBare)
-	res.bareDirs = bareDirs
+// scan 对一次发现结果并发采集全部仓库（顶层 + 容器子仓库）并做重复 worktree 去重，
+// 不进入任何仓库内部。单个仓库采集失败捕获为破损仓库（CollectErr），不中止采集；
+// 联网判定的 fetch 失败标记随发现项带进快照。只统计，不做任何修改。
+// 输出按名字排序保证确定。
+func scan(root string, d discovery) scanResult {
+	var res scanResult
+	res.root = root
+	res.NonGit = d.nonGit
+	res.Bare = len(d.bareDirs) + len(d.nestedBare)
+	res.bareDirs = d.bareDirs
 
 	// 采集阶段：全部仓库并发快照（顶层 + 容器子仓库），顺序与发现顺序一致。
-	all := append([]foundRepo{}, top...)
-	for _, p := range plans {
+	all := append([]foundRepo{}, d.top...)
+	for _, p := range d.plans {
 		all = append(all, p.repos...)
 	}
 	snapshots := collectAll(all)
@@ -122,12 +131,12 @@ func Scan(root string, depth int) (ScanResult, error) {
 	// worktree 去重（GLOSSARY.md）：主仓索引跨顶层与容器统一建立，再按段过滤，
 	// 保持顶层/容器的分段对齐。
 	mains := commonDirsOfMains(snapshots)
-	res.Repos = filterWorktrees(snapshots[:len(top)], mains, &res.WorktreeSkipped)
-	idx := len(top)
-	for _, p := range plans {
+	res.Repos = filterWorktrees(snapshots[:len(d.top)], mains, &res.WorktreeSkipped)
+	idx := len(d.top)
+	for _, p := range d.plans {
 		end := idx + len(p.repos)
 		kept := filterWorktrees(snapshots[idx:end], mains, &res.WorktreeSkipped)
-		res.Containers = append(res.Containers, Container{
+		res.Containers = append(res.Containers, container{
 			Name:  p.name,
 			Repos: kept,
 		})
@@ -142,7 +151,7 @@ func Scan(root string, depth int) (ScanResult, error) {
 		sort.Slice(subs, func(a, b int) bool { return subs[a].Name < subs[b].Name })
 	}
 	sort.Strings(res.NonGit)
-	return res, nil
+	return res
 }
 
 // commonDirsOfMains 建立主仓索引：采集成功且非 worktree 的快照按 commonDir 记录，
@@ -207,6 +216,7 @@ func discover(dir, rel string, budget int, out *[]foundRepo, bare *[]string) {
 // collectAll 并发采集快照（worker 池限流），结果顺序与输入一致。
 // 单个仓库采集失败不中止整场扫描：错误捕获进该仓库快照的 CollectErr
 // （破损仓库，如 .git 为空目录 git 不认），其余仓库照常采集，由报告层单独汇总。
+// 发现项上的 fetch 失败标记随快照带出（⚠ 远程未验证）。
 func collectAll(repos []foundRepo) []Snapshot {
 	snapshots := make([]Snapshot, len(repos))
 	jobs := make([]func(), len(repos))
@@ -216,6 +226,7 @@ func collectAll(repos []foundRepo) []Snapshot {
 			if err != nil {
 				snap.CollectErr = err.Error()
 			}
+			snap.FetchFailed = fr.fetchFailed
 			snapshots[i] = snap
 		}
 	}

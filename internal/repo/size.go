@@ -16,13 +16,14 @@ type sizeJob struct {
 	apply func(int64)
 }
 
-// MeasureSizes 并发测量全部统计单元的目录大小并写回快照：
+// measureSizes 并发测量全部统计单元的目录大小并写回快照：
 // 顶层仓库与容器子仓库写入各自的 SizeBytes（整个目录含 .git，即删除后真实释放空间）；
-// 容器目录整体测量写入 Container.SizeBytes；
+// 容器目录整体测量写入 container.SizeBytes；
 // 顶层条目（仓库+容器+bare+非 git 目录）合计写入 topLevelBytes——
 // 每个顶层条目只算一次，容器内子仓库不重复累计（防容器双计）。
 // 尽力而为：不可读条目按 0 跳过，不报错。
-func (res *ScanResult) MeasureSizes(root string) {
+func (res *scanResult) measureSizes() {
+	root := res.root
 	var topLevel atomic.Int64
 	jobs := make([]sizeJob, 0)
 

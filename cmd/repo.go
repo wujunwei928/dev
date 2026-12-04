@@ -56,21 +56,16 @@ fetch 失败仅打 ⚠ 远程未验证 标记，不改变归类。只统计不�
 				return err
 			}
 
-			// 联网判定：必须在 Scan 之前刷新远程跟踪引用，本地判定才能读到新数据。
-			// fetch 是本工具唯一的写操作；默认模式跳过本步骤，零网络调用。
-			var fetchFailed map[string]bool
-			if fetch {
-				fetchFailed = repo.FetchRoot(root, depth)
-			}
-
-			scan, err := repo.Scan(root, depth)
+			// 联网判定（--fetch）与本地判定的差别只在选项里；fetch 先于采集、测量先于
+			// 归档的调用顺序由包保证，这里只表达意图。
+			report, err := repo.Stat(root, repo.StatOptions{
+				Depth: depth,
+				Fetch: fetch,
+				Sort:  sortKey,
+			})
 			if err != nil {
 				return err
 			}
-			scan.MeasureSizes(root)
-			// ⚠ 远程未验证 标记要覆盖顶层仓库与容器子仓库（归类不变，仍按本地数据）。
-			scan.MarkFetchFailed(fetchFailed)
-			report := repo.BuildReport(root, scan, sortKey)
 
 			if jsonOut {
 				encoder := json.NewEncoder(cmd.OutOrStdout())

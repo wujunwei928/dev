@@ -1,5 +1,6 @@
-// Package repo 实现 dev repo 子命令的仓库状态采集与分类。
-// 采集与分类之间的唯一契约是 Snapshot（仓库状态快照）。
+// Package repo 实现 dev repo 子命令的仓库状态统计：对外唯一入口是 Stat（一次统计，
+// 返回与 JSON 同构的 Report），调用顺序收在包内。采集与分类之间的唯一契约是
+// Snapshot（仓库状态快照）。
 package repo
 
 import (
