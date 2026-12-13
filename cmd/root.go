@@ -20,10 +20,11 @@ var (
 
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
-	Use:     "dev",
-	Short:   "研发工具箱",
-	Long:    `研发工具箱`,
-	Version: updater.CurrentVersion(Version).Version, // 三级解析: ldflags 注入 > buildinfo 主模块版本 > devel+短commit, 会有 -v 和 --version 选项
+	Use:              "dev",
+	Short:            "研发工具箱",
+	PersistentPreRun: func(*cobra.Command, []string) { initConfig() },
+	Long:             `研发工具箱`,
+	Version:          updater.CurrentVersion(Version).Version, // 三级解析: ldflags 注入 > buildinfo 主模块版本 > devel+短commit, 会有 -v 和 --version 选项
 	// Uncomment the following line if your bare application
 	// has an action associated with it:
 	// Run: func(cmd *cobra.Command, args []string) { },
@@ -39,8 +40,6 @@ func Execute() {
 }
 
 func init() {
-	// 加载默认配置
-	cobra.OnInitialize(initConfig)
 	// 指定自定义配置文件
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.dev.yaml)")
 
@@ -52,7 +51,8 @@ func init() {
 	rootCmd.AddCommand(NewCmdHttp())    // http服务
 	rootCmd.AddCommand(NewCmdUrl())     // 打开网址，文件夹或文件
 	rootCmd.AddCommand(NewCmdGo())      // go相关
-	rootCmd.AddCommand(NewCmdUpdate())  // 更新检查与升级
+	rootCmd.AddCommand(NewCmdWSL())
+	rootCmd.AddCommand(NewCmdUpdate()) // 更新检查与升级
 }
 
 func initConfig() {

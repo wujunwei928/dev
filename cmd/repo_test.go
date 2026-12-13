@@ -16,7 +16,7 @@ import (
 	"github.com/wujunwei928/dev/internal/repo/fixture"
 )
 
-// TestMain 隔离 viper 配置：cobra OnInitialize 会在命令执行时触发 initConfig，
+// TestMain 隔离 viper 配置：根命令的 PersistentPreRun 会在命令执行时触发 initConfig，
 // 指向临时空配置，避免测试读写用户主目录的 ~/.dev.yaml。
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "dev-cmd-cfg-")

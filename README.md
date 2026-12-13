@@ -19,6 +19,7 @@
       * [json: json工具](#json-json工具)
       * [sql: sql工具](#sql-sql工具)
       * [word: 单词工具](#word-单词工具)
+      * [wsl: 回收 WSL 2 虚拟磁盘空间](#wsl-回收-wsl-2-虚拟磁盘空间)
    * [依赖模块](#依赖模块)
    * [常见问题](#常见问题)
 
@@ -41,6 +42,7 @@
 | json | json转golang结构体 |
 | sql | sql转golang结构体 |
 | word | 下划线转驼峰, 驼峰转下划线 |
+| wsl | 检查和回收 Windows 上 WSL 2 虚拟磁盘空间 |
 
 **查看帮助**
 ```bash
@@ -433,6 +435,24 @@ dev word -m 4 abc_def
 dev word -m 5 AbcDefGhk
 ```
 
+
+## wsl: 回收 WSL 2 虚拟磁盘空间
+
+从 Windows 宿主机运行，可在 cmd.exe 或 pwsh 中使用。命令直接调用 Windows 和 WSL，无需安装 PowerShell 7。
+
+```text
+dev wsl
+dev wsl list
+dev wsl plan --distro "<发行版完整名称>"
+dev wsl compact --distro "<发行版完整名称>"
+```
+
+- 直接运行 `dev wsl` 打开操作菜单。交互终端中，`plan` 或 `compact` 省略 `--distro` 时可以从列表选择一个发行版。
+- `list` 和 `plan` 只读。发行版、注册的 VHDX 路径、宿主卷及可用空间均从当前 Windows 用户的环境取得。
+- `compact` 会停止目标发行版并压缩虚拟磁盘，随后验证发行版能启动并读取根文件系统。请先保存目标发行版里的工作。
+- `list`、`plan`、`compact` 都支持 `--json`。JSON 模式不交互，`plan` 和 `compact` 需要 `--distro`，`compact` 还需要 `--yes`。`--yes` 只跳过工具自身的确认，Windows UAC 仍可能要求授权。
+
+本机 WSL 支持原生压缩时优先使用原生命令。旧版 WSL 使用 `fstrim` 和管理员 DiskPart，只停止选中的发行版。旧版 DiskPart 需要能验证为同一文件的兼容 DOS 路径，遇到旧版工具无法处理的长路径或非 ASCII 路径时请升级到支持原生压缩的 WSL。Docker Desktop 管理的发行版和 VHDX 由 Docker 工具处理。
 
 # 依赖模块
 |模块|作用|
