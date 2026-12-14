@@ -9,8 +9,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 
+	"github.com/mattn/go-runewidth"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
@@ -116,17 +116,42 @@ func wslList(cmd *cobra.Command, useJSON bool) error {
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), "当前 Windows 用户没有已注册的 WSL 发行版。")
 		return err
 	}
-	out := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintln(out, "发行版\t版本\t状态\tVHDX\t宿主卷可用空间")
+	rows := [][]string{{"发行版", "版本", "状态", "VHDX", "宿主卷可用空间"}}
 	for _, item := range items {
 		if item.Issue != "" {
-			fmt.Fprintf(out, "%s\t%d\t%s\t%s\t-\n", item.Name, item.Version, item.State, item.Issue)
+			rows = append(rows, []string{item.Name, strconv.Itoa(item.Version), item.State, item.Issue, "-"})
 			continue
 		}
-		fmt.Fprintf(out, "%s\t%d\t%s\t%s (%s)\t%s (%s)\n", item.Name, item.Version, item.State,
-			item.Disk.Path, wslGiB(item.Disk.LengthBytes), wslVolume(item.Disk), wslGiB(item.Disk.FreeBytes))
+		rows = append(rows, []string{item.Name, strconv.Itoa(item.Version), item.State,
+			fmt.Sprintf("%s (%s)", item.Disk.Path, wslGiB(item.Disk.LengthBytes)),
+			fmt.Sprintf("%s (%s)", wslVolume(item.Disk), wslGiB(item.Disk.FreeBytes))})
 	}
-	return out.Flush()
+	return printWSLTable(cmd.OutOrStdout(), rows)
+}
+
+// printWSLTable 左对齐打印表格，列间留两个空格，列宽按终端显示宽度计算。
+// text/tabwriter 按码点计宽，而中文占两格，会让中文表头和单元格相对其他行偏移。
+func printWSLTable(out io.Writer, rows [][]string) error {
+	widths := make([]int, len(rows[0]))
+	for _, row := range rows {
+		for i, cell := range row {
+			widths[i] = max(widths[i], runewidth.StringWidth(cell))
+		}
+	}
+	for _, row := range rows {
+		var line strings.Builder
+		for i, cell := range row {
+			line.WriteString(cell)
+			// 末列不填充，避免行尾空白。
+			if i+1 < len(row) {
+				line.WriteString(strings.Repeat(" ", widths[i]-runewidth.StringWidth(cell)+2))
+			}
+		}
+		if _, err := fmt.Fprintln(out, line.String()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func wslAction(cmd *cobra.Command, input *bufio.Reader, name string, compact, yes, useJSON bool) error {

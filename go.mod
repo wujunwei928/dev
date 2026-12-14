@@ -6,6 +6,7 @@ require (
 	github.com/PuerkitoBio/goquery v1.10.0
 	github.com/c-bata/go-prompt v0.2.6
 	github.com/go-resty/resty/v2 v2.15.2
+	github.com/mattn/go-runewidth v0.0.15
 	github.com/pterm/pterm v0.12.79
 	github.com/samber/lo v1.47.0
 	github.com/spf13/cobra v1.8.1
@@ -29,7 +30,6 @@ require (
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.13 // indirect
 	github.com/mattn/go-isatty v0.0.17 // indirect
-	github.com/mattn/go-runewidth v0.0.15 // indirect
 	github.com/mattn/go-tty v0.0.3 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.2.2 // indirect
