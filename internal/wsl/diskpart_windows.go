@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -61,6 +63,11 @@ func runDiskPart(path string) error {
 	if !diskPartDOSPath(path) {
 		return errors.New("拒绝将无法确认的路径传给 DiskPart")
 	}
+	// wsl --terminate 返回后 vhdmp 仍持有句柄（内核延迟关闭，实测约 60 秒），
+	// compact 撞上未释放的句柄会以“参数不正确”失败，先等文件完全释放再交给 DiskPart。
+	if err := waitForDiskRelease(path, 120*time.Second); err != nil {
+		return err
+	}
 	systemDir, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
@@ -89,12 +96,67 @@ func runDiskPart(path string) error {
 	if windows.GetCurrentProcessToken().IsElevated() {
 		output, err := exec.Command(app, "/s", name).CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("DiskPart 压缩失败: %w: %s", err, strings.TrimSpace(decodeOutput(output)))
+			return fmt.Errorf("DiskPart 压缩失败: %w: %s", err, strings.TrimSpace(decodeANSI(output)))
 		}
 		return nil
 	}
-	return runElevatedDiskPart(app, name)
+	return runElevatedDiskPart(filepath.Join(systemDir, "cmd.exe"), app, name)
 }
+
+// 独占打开探测 VHDX 是否仍被 WSL 持有，持有期间轮询等待。
+func waitForDiskRelease(path string, timeout time.Duration) error {
+	pointer, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		handle, err := windows.CreateFile(pointer, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err == nil {
+			windows.CloseHandle(handle)
+			return nil
+		}
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return fmt.Errorf("确认 VHDX 释放状态失败: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("VHDX 等待 %s 后仍被占用（内核 vhdmp 延迟关闭通常约 1 分钟）；请稍后重试", timeout)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// DiskPart 控制台输出使用系统 ANSI 代码页（中文 Windows 为 GBK）。
+func decodeANSI(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	const mbErrInvalidChars = 8
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("MultiByteToWideChar")
+	r1, _, _ := proc.Call(0, mbErrInvalidChars, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), 0, 0)
+	if r1 == 0 {
+		return string(data)
+	}
+	buf := make([]uint16, r1)
+	proc.Call(0, mbErrInvalidChars, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return windows.UTF16ToString(buf)
+}
+
+// 读取 DiskPart 输出日志，去掉进度刷屏后返回供报错使用的尾部。
+func diskPartOutputTail(path string, limit int) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	text := progressLine.ReplaceAllString(decodeANSI(data), "")
+	text = strings.TrimSpace(text)
+	if len(text) > limit {
+		text = text[len(text)-limit:]
+	}
+	return text
+}
+
+var progressLine = regexp.MustCompile(`\s*\d+ percent completed`)
 
 func lockDiskPartScript(path string, expected []byte) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
@@ -135,18 +197,20 @@ type shellExecuteInfo struct {
 
 var shellExecuteEx = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW")
 
-func runElevatedDiskPart(app, script string) error {
-	file, err := windows.UTF16PtrFromString(app)
+func runElevatedDiskPart(cmdPath, app, script string) error {
+	log, err := os.CreateTemp("", "dev-wsl-log-*.txt")
 	if err != nil {
 		return err
 	}
-	parameters, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{"/s", script}))
-	if err != nil {
-		return err
-	}
+	logPath := log.Name()
+	log.Close()
+	defer os.Remove(logPath)
+	// DiskPart 的输出无法经 ShellExecuteEx 捕获，改由提权的 cmd 重定向到日志；
+	// /c 的外层引号形式保证内层引号路径与重定向被 cmd 正确解析。
+	parameters := fmt.Sprintf(`/c ""%s" /s "%s" > "%s" 2>&1"`, app, script, logPath)
 	info := shellExecuteInfo{
 		mask: 0x40 | 0x100, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
-		verb: windows.StringToUTF16Ptr("runas"), file: file, parameters: parameters,
+		verb: windows.StringToUTF16Ptr("runas"), file: windows.StringToUTF16Ptr(cmdPath), parameters: windows.StringToUTF16Ptr(parameters),
 		show: windows.SW_HIDE,
 	}
 	info.size = uint32(unsafe.Sizeof(info))
@@ -177,7 +241,10 @@ func runElevatedDiskPart(app, script string) error {
 		return err
 	}
 	if exitCode != 0 {
-		return fmt.Errorf("DiskPart 压缩失败，退出码 %d", exitCode)
+		if tail := diskPartOutputTail(logPath, 1500); tail != "" {
+			return fmt.Errorf("DiskPart 压缩失败，退出码 %#x (%d):\n%s", exitCode, exitCode, tail)
+		}
+		return fmt.Errorf("DiskPart 压缩失败，退出码 %#x (%d)，且未能读取 DiskPart 输出日志", exitCode, exitCode)
 	}
 	return nil
 }

@@ -208,7 +208,7 @@ func wslAction(cmd *cobra.Command, input *bufio.Reader, name string, compact, ye
 		}
 	}
 
-	fmt.Fprintf(cmd.ErrOrStderr(), "正在压缩 %q，完成后会验证发行版启动。\n", plan.Target.Name)
+	fmt.Fprintf(cmd.ErrOrStderr(), "正在压缩 %q；完成后会验证发行版启动。若刚停止发行版，等待 vhdmp 释放磁盘可能需要约 1 分钟。\n", plan.Target.Name)
 	result, err := wsl.Compact(cmd.Context(), plan)
 	if useJSON {
 		return errors.Join(err, json.NewEncoder(cmd.OutOrStdout()).Encode(result))
